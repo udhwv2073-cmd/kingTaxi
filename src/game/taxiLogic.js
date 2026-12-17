@@ -11,6 +11,8 @@ export const SHIFT_SECONDS = 180;
 export const PICKUP_RADIUS = 4;
 export const PICKUP_MAX_SPEED = 2;
 export const PICKUP_HOLD = 0.6;
+export const DROPOFF_MAX_SPEED = 4;   // m/s — the taxi must slow down to let the passenger out
+export const WAIT_PATIENCE = 45;      // s — a waiting passenger gives up and walks away after this
 export const NITRO_SECONDS = 2;
 export const NITRO_BOOST_SPEED = 1.35;
 export const NITRO_BOOST_ACCEL = 1.6;
@@ -275,6 +277,7 @@ export function createShift({ daily = false } = {}) {
     damages: 0,
     deliveries: 0,
     angry: 0,
+    missed: 0,
     combo: 1,
     maxCombo: 1,
     lastDropoffAt: -Infinity,
@@ -372,6 +375,7 @@ export function shiftSummary(state) {
     maxCombo: state.maxCombo,
     damages: state.damages,
     angry: state.angry,
+    missed: state.missed,
     collisions: state.collisions,
     violations: state.violations,
     total: state.money,

@@ -3040,3 +3040,20 @@
 }
 
 /* ---------------------------------------------------------------- end */
+
+/* ================================================================ portrait phones: full-width menu
+   (54vw left ~220px on a phone, which clipped the language switcher and wrapped the title) */
+@media (max-width: 640px) and (orientation: portrait) {
+  .menu-panel {
+    width: 100%;
+    padding-inline: 18px;
+  }
+
+  .menu-top .lang-switch {
+    max-width: 100%;
+  }
+
+  .menu-panel .lang-btn {
+    padding: 6px 8px;
+  }
+}

@@ -110,10 +110,25 @@ function PassengerCard({ snap, t, lang, rtl }) {
           <div className="hud-bar"><span className="hud-bar-fill is-good" style={{ width: `${holdPct * 100}%` }} /></div>
         </div>
       ) : (
-        <div className="hud-card-hint">
-          <span>{t('taxi.hud.pickupHint')}</span>
-          {offer.dist != null ? <span className="hud-dist">{t('taxi.hud.distance', { m: formatNum(offer.dist, lang) })}</span> : null}
-        </div>
+        <>
+          <div className="hud-card-hint">
+            <span>{t('taxi.hud.pickupHint')}</span>
+            {offer.dist != null ? <span className="hud-dist">{t('taxi.hud.distance', { m: formatNum(offer.dist, lang) })}</span> : null}
+          </div>
+          {offer.patience != null ? (
+            <div className="hud-patience">
+              <div className="hud-patience-head">
+                <span>{t('taxi.hud.patience')}</span>
+                <div className="hud-bar">
+                  <span
+                    className={`hud-bar-fill ${offer.patience > 0.5 ? 'is-good' : offer.patience > 0.22 ? 'is-mid' : 'is-bad'}`}
+                    style={{ width: `${offer.patience * 100}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </>
       )}
     </section>
   );

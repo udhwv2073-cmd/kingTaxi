@@ -3,6 +3,7 @@
 // (see GameTaxi.jsx), so the whole shift loop can be unit-tested in Node with tiny fakes.
 import {
   PICKUP_RADIUS, PICKUP_MAX_SPEED, PICKUP_HOLD, NITRO_SECONDS, COLLISION_PENALTY,
+  DROPOFF_MAX_SPEED, WAIT_PATIENCE,
   createCar, createShift, carParams, nitroCapacity, refillNitro, computeFare, computePar,
   registerPickup, registerCollision, registerViolation, tickShift, completeTrip, expectedFare,
   tripPatience, shiftSummary, dailyKey, dailySeed, mulberry32, defaultSave,
@@ -72,6 +73,7 @@ export function createGame(overrides = {}) {
     nav: null,
     hold: 0,
     holdActive: false,
+    slowWarned: false,
     spawnTimer: 0,
     collisionCd: 0,
     signalTime: 0,
@@ -214,6 +216,7 @@ export function addOffer(g, { defer = false } = {}) {
     nameKey: `taxi.passengers.names.${pick.passengerIndex}`,
     destI18nKey: `${pick.destKind === 'landmark' ? 'taxi.dest.landmarks' : 'taxi.dest.streets'}.${pick.destKey}`,
     holding: 0,
+    waited: 0,
   };
   updateOfferRoute(g, fromTile);
   if (g.scene) {
@@ -404,11 +407,17 @@ export function stepPlaying(g, dt) {
   if (postHit) wallHits.push(postHit);
   const tile = worldToTile(car.x, car.z);
 
-  // collisions (buildings / traffic) with a 1.5 s cooldown so scraping a wall counts once
+  // collisions (buildings / traffic) with a 1.5 s cooldown so scraping a wall counts once.
+  // Traffic that rams the taxi (atFault === false) still shakes and crashes, but is not penalised.
   if ((wallHits.length > 0 || trafficHit) && g.collisionCd <= 0) {
     g.collisionCd = COLLISION_COOLDOWN;
-    registerCollision(g.shift);
-    pushToast(g, 'taxi.toast.collision', { n: COLLISION_PENALTY }, 'bad');
+    const atFault = wallHits.length > 0 || !trafficHit || trafficHit.atFault !== false;
+    if (atFault) {
+      registerCollision(g.shift);
+      pushToast(g, 'taxi.toast.collision', { n: COLLISION_PENALTY }, 'bad');
+    } else {
+      pushToast(g, 'taxi.toast.notYourFault', null, 'info');
+    }
     const power = clamp(Math.abs(car.speed) / 18 + 0.45, 0.45, 1.4);
     if (g.scene && g.scene.shake) g.scene.shake(0.55);
     if (g.audio) g.audio.crash(power);
@@ -428,7 +437,23 @@ export function stepPlaying(g, dt) {
   if (g.shift.trip) {
     const trip = g.shift.trip;
     const d = Math.hypot(car.x - trip.dest.x, car.z - trip.dest.z);
-    if (d <= PICKUP_RADIUS) deliverTrip(g);
+    if (d <= PICKUP_RADIUS) {
+      if (Math.hypot(car.vx, car.vz) < DROPOFF_MAX_SPEED) deliverTrip(g);
+      else if (!g.slowWarned) {
+        g.slowWarned = true;
+        pushToast(g, 'taxi.toast.slowDown', null, 'info');
+      }
+    }
+  } else if (g.offer && !g.holdActive && (g.offer.waited += dt) >= WAIT_PATIENCE) {
+    // the waiting passenger gave up: they walk away and someone else calls a taxi
+    g.shift.missed += 1;
+    if (g.scene) {
+      g.scene.passengerHide();
+      g.scene.setRing(null);
+    }
+    pushToast(g, 'taxi.toast.gaveUp', null, 'bad');
+    if (g.audio) g.audio.angry();
+    addOffer(g, { defer: true });
   } else if (g.offer) {
     const offer = g.offer;
     const tileKey = `${tile.r},${tile.c}`;
@@ -457,6 +482,7 @@ export function stepPlaying(g, dt) {
         g.routeTile = null;
         g.hold = 0;
         g.holdActive = false;
+        g.slowWarned = false;
         pushToast(g, 'taxi.pickup.boarded', null, 'good');
         if (g.scene) g.scene.setRing({ x: offer.dest.x, z: offer.dest.z, color: DEST_RING_COLOR });
       }
@@ -507,6 +533,7 @@ export function makeHud(g, t, lang = 'ar') {
       fare: Math.round(o.fare),
       holding: g.holdActive ? g.hold : 0,
       holdTime: PICKUP_HOLD,
+      patience: Math.max(0, Math.min(1, 1 - (o.waited || 0) / WAIT_PATIENCE)),
       category: o.category,
       dist,
     };

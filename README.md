@@ -48,7 +48,7 @@ blender -b --factory-startup --python tools/blender/render_taxi.py
 - H: بوق
 - M: الخريطة
 - P: إيقاف
-- R: إعادة
+- R: إيقاف مؤقت ثم R مرة ثانية لإعادة الوردية
 - Esc: رجوع/إيقاف
 
 ## ملاحظات

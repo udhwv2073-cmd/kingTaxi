@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CAR, WHEEL_RADIUS, SHIFT_SECONDS, PICKUP_HOLD, PICKUP_MAX_SPEED, NITRO_SECONDS,
   NITRO_BOOST_SPEED, NITRO_BOOST_ACCEL, COMBO_WINDOW, COMBO_MAX, ANGRY_FACTOR, FAST_FACTOR,
-  COLLISION_PENALTY, SIGNAL_PENALTY, DELIVERY_TIME, FAST_DELIVERY_TIME,
+  COLLISION_PENALTY, SIGNAL_PENALTY, DELIVERY_TIME, FAST_DELIVERY_TIME, DROPOFF_MAX_SPEED, WAIT_PATIENCE,
   createCar, stepCar, updateWheels,
   UPGRADES, UPGRADE_KEYS, PAINTS, PAINT_PRICE, DEFAULT_PAINT, DEFAULT_SETTINGS,
   defaultSave, mergeSave, levelForSave, upgradeCost, buyUpgrade, buyPaint, selectPaint,
@@ -2242,4 +2242,84 @@ test('Blender CLI scripts follow the manual contract and print RESULT PASS', () 
   assert.ok(fs.existsSync(path.join(ROOT, 'tools/blender/taxi.py')));
   assert.ok(fs.existsSync(path.join(ROOT, 'tools/blender/check_taxi.py')));
   assert.ok(fs.existsSync(path.join(ROOT, 'tools/blender/render_taxi.py')));
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes: fair traffic collisions, slow drop-off, waiting-passenger patience
+// ---------------------------------------------------------------------------
+test('drop-off needs the taxi to slow down below DROPOFF_MAX_SPEED and warns once per trip', () => {
+  const g = newSession(101);
+  const trip = boardNow(g);
+  placeCar(g, trip.dest.x, trip.dest.z);
+  g.car.vx = DROPOFF_MAX_SPEED + 4;
+  stepPlaying(g, DT);
+  assert.ok(g.shift.trip, 'driving through the ring does not deliver');
+  assert.equal(g.toasts.filter((x) => x.key === 'taxi.toast.slowDown').length, 1);
+  placeCar(g, trip.dest.x, trip.dest.z);
+  g.car.vx = DROPOFF_MAX_SPEED + 4;
+  stepPlaying(g, DT);
+  assert.equal(g.toasts.filter((x) => x.key === 'taxi.toast.slowDown').length, 1, 'warning is not spammed');
+  placeCar(g, trip.dest.x, trip.dest.z);
+  stepPlaying(g, DT);
+  assert.equal(g.shift.trip, null);
+  assert.equal(g.shift.deliveries, 1);
+});
+
+test('a waiting passenger gives up after WAIT_PATIENCE seconds and a new one spawns', () => {
+  const g = newSession(101);
+  const first = g.offer;
+  assert.equal(makeHud(g, makeT('en'), 'en').offer.patience, 1);
+  first.waited = WAIT_PATIENCE * 0.5;
+  assert.ok(Math.abs(makeHud(g, makeT('en'), 'en').offer.patience - 0.5) < 1e-9);
+  const hidesBefore = g.scene.hides;
+  first.waited = WAIT_PATIENCE - DT / 2;
+  stepPlaying(g, DT);
+  assert.equal(g.offer, null);
+  assert.equal(g.scene.hides, hidesBefore + 1);
+  assert.equal(g.shift.missed, 1);
+  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.gaveUp'));
+  assert.ok(Math.abs(g.spawnTimer - SPAWN_DELAY) < 1e-9);
+  stepSeconds(g, SPAWN_DELAY + 0.1);
+  assert.ok(g.offer, 'next passenger appears');
+  assert.ok(g.offer.waited < 0.5, 'the new passenger starts with full patience');
+});
+
+test('a passenger already boarding never gives up', () => {
+  const g = newSession(101);
+  const offer = g.offer;
+  placeCar(g, offer.pickup.x, offer.pickup.z);
+  stepPlaying(g, DT);
+  assert.ok(g.holdActive);
+  offer.waited = WAIT_PATIENCE + 5;
+  stepSeconds(g, 0.7);
+  assert.ok(g.shift.trip, 'boarding finishes');
+  assert.equal(g.shift.missed, 0);
+});
+
+test('traffic that rams the taxi is not the player\'s fault: no penalty, but still feedback', () => {
+  const g = newSession(101);
+  const away = safeRoadPoint(g, [g.offer.pickup], 12);
+  placeCar(g, away.x, away.z);
+  g.scene.traffic = { nx: 1, nz: 0, overlap: 0.2, atFault: false };
+  stepPlaying(g, DT);
+  assert.equal(g.shift.collisions, 0);
+  assert.ok(!g.toasts.some((x) => x.key === 'taxi.toast.collision'));
+  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.notYourFault'));
+  assert.equal(g.audio.crashes, 1);
+  assert.equal(g.scene.shakes, 1);
+
+  const h = newSession(101);
+  placeCar(h, away.x, away.z);
+  h.scene.traffic = { nx: 1, nz: 0, overlap: 0.2, atFault: true };
+  stepPlaying(h, DT);
+  assert.equal(h.shift.collisions, 1, 'player-caused traffic crash is penalised');
+  assert.ok(h.toasts.some((x) => x.key === 'taxi.toast.collision'));
+});
+
+test('new toast keys exist in every language', () => {
+  for (const lang of LANGS) {
+    for (const key of ['slowDown', 'gaveUp', 'notYourFault']) {
+      assert.equal(typeof DICT[lang].taxi.toast[key], 'string', `${lang}: taxi.toast.${key}`);
+    }
+  }
 });

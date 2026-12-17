@@ -416,6 +416,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     let raf = 0;
     let last = 0;
     let lastHud = 0;
+    let frameErrors = 0;
     const g = getGame();
     let scene = null;
     let audio = null;
@@ -438,6 +439,8 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
         audioRef.current = audio;
         g.scene = scene;
         g.audio = audio;
+        // dev-only QA hook: lets browser tests read the live session (never shipped in production builds)
+        if (import.meta.env.DEV && typeof window !== 'undefined') window.__kingTaxi = g;
 
         const s = saveRef.current.settings;
         scene.setPaint(saveRef.current.paint);
@@ -488,7 +491,8 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
               scene.frame(0, { car: g.car, signalTime: g.signalTime, braking: false });
             }
           } catch (err) {
-            console.error('[king-taxi] frame error', err);
+            // log the first error in full, then only every 300th so a broken frame cannot flood the console
+            if (frameErrors++ % 300 === 0) console.error(`[king-taxi] frame error (x${frameErrors})`, err);
           }
         };
         last = performance.now();
@@ -555,7 +559,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
         }
         if (e.repeat) return;
         if (e.code === 'KeyP') { e.preventDefault(); A.pause(); }
-        else if (e.code === 'KeyR') A.restart();
+        else if (e.code === 'KeyR') { e.preventDefault(); A.pause(); } // restart is confirmed from the pause menu
         else if (e.code === 'KeyC') A.cycleCamera();
         else if (e.code === 'KeyH') A.horn();
         else if (e.code === 'KeyM') A.toggleMap();

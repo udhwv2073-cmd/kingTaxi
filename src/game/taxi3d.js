@@ -51,7 +51,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   });
   renderer.setPixelRatio(Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 1.5));
   renderer.shadowMap.enabled = shadowsOn;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap; // PCFSoftShadowMap was removed in three r18x (falls back with a warning)
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   const scene = new THREE.Scene();
@@ -629,7 +629,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   }
 
   // Per-car stop constraints (red light / car ahead). Returns { stopS, byCar }.
-  function trafficConstraint(t, sigTime) {
+  function trafficConstraint(t, sigTime, player) {
     let stopS = Infinity;
     let byCar = false;
     const nr = t.r + DIRS[t.dir][0];
@@ -653,6 +653,17 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
       const gap = 6.2 + (o.model === 'bus' ? 2.2 : 0);
       const cand = t.s + ahead - gap;
       if (cand < stopS) { stopS = cand; byCar = true; }
+    }
+    // the player's taxi is an obstacle too: traffic brakes behind it instead of ramming it
+    if (player && Number.isFinite(player.x)) {
+      const dx = player.x - t.x;
+      const dz = player.z - t.z;
+      const ahead = dx * fwd.x + dz * fwd.z;
+      const lateral = Math.abs(dx * right.x + dz * right.z);
+      if (ahead > 0.5 && ahead <= 13 && lateral <= 2.1) {
+        const cand = t.s + ahead - 5.2;
+        if (cand < stopS) { stopS = cand; byCar = true; }
+      }
     }
     return { stopS, byCar };
   }
@@ -680,7 +691,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
         if (t.cur > 0) advanceTrafficDistance(t, t.cur * dt);
         continue;
       }
-      const cons = trafficConstraint(t, sigTime);
+      const cons = trafficConstraint(t, sigTime, player);
       let target = t.speed;
       let needStop = false;
       let allowMove = 0;
@@ -765,6 +776,10 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
       car.x += nx * overlap;
       car.z += nz * overlap;
       const dv = DIR_VEC[t.dir];
+      // Who drove into whom? n points from the traffic car to the taxi.
+      const playerInto = -(car.vx * nx + car.vz * nz);
+      const trafficInto = (dv.x * nx + dv.z * nz) * t.cur;
+      const atFault = !(trafficInto > 1 && trafficInto > playerInto);
       const rvx = car.vx - dv.x * t.cur;
       const rvz = car.vz - dv.z * t.cur;
       const vn = rvx * nx + rvz * nz;
@@ -776,7 +791,10 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
       t.stun = Math.max(t.stun, 1.1);
       t.blocked = 0;
       if (!hit || overlap > hit.overlap) {
-        hit = { nx, nz, overlap, speed: Math.max(0, -vn), x: car.x - nx * overlap * 0.5, z: car.z - nz * overlap * 0.5, id: t.id };
+        hit = {
+          nx, nz, overlap, atFault, speed: Math.max(0, -vn),
+          x: car.x - nx * overlap * 0.5, z: car.z - nz * overlap * 0.5, id: t.id,
+        };
       }
     }
     return hit;
@@ -810,6 +828,9 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   function applyModeVisibility() {
     showroom.visible = mode === 'showroom';
     playGroup.visible = mode === 'play';
+    // The showroom sits at the world origin, inside the city's centre blocks: hide the city in menus,
+    // otherwise the orbiting camera ends up inside a building and the city is rendered for nothing.
+    cityGroup.visible = mode === 'play';
   }
 
   function setMode(next) {
@@ -873,8 +894,10 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     showTime += dt;
     showTaxi.root.rotation.y = 0.55 + showTime * 0.38;
     const a = 0.3 + Math.sin(showTime * 0.24) * 0.52;
-    const px = Math.sin(a) * 7.7;
-    const pz = 2.2 + Math.cos(a) * 7.5;
+    // pull the orbit back on narrow (portrait) screens so the whole taxi stays in frame
+    const far = camera.aspect < 1.2 ? Math.min(2.1, 1.35 / Math.max(0.3, camera.aspect)) : 1;
+    const px = Math.sin(a) * 7.7 * far;
+    const pz = 2.2 + Math.cos(a) * 7.5 * far;
     camera.up.set(0, 1, 0);
     camera.position.set(px, 2.85 + Math.sin(showTime * 0.19) * 0.22, pz);
     camera.fov = 42;
@@ -990,11 +1013,35 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     camera.updateProjectionMatrix();
   }
 
+  // Free every GPU resource the scene owns (geometries, materials, textures) and the WebGL context,
+  // so leaving the game page and coming back does not leak video memory.
   function dispose() {
     discardPassenger();
     for (const t of traffic) trafficGroup.remove(t.root);
     traffic.length = 0;
+    const seen = new Set();
+    const free = (x) => {
+      if (!x || seen.has(x) || typeof x.dispose !== 'function') return;
+      seen.add(x);
+      x.dispose();
+    };
+    const roots = [scene, ...Object.values(models || {}).map((m) => m && m.scene).filter(Boolean)];
+    for (const root of roots) {
+      root.traverse((o) => {
+        if (o.isInstancedMesh) free(o);
+        if (o.geometry) free(o.geometry);
+        const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+        for (const m of mats) {
+          for (const key of Object.keys(m)) if (m[key] && m[key].isTexture) free(m[key]);
+          free(m);
+        }
+      });
+    }
+    for (const map of Object.values(trafficPaint)) {
+      for (const list of map.values()) for (const m of list) free(m);
+    }
     renderer.dispose();
+    try { renderer.forceContextLoss(); } catch { /* context already gone */ }
   }
 
   applyModeVisibility();

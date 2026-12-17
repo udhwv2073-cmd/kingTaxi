@@ -22,12 +22,26 @@ export function modelUrl(name, base) {
   return `${prefix}models/taxi/${name}.glb`;
 }
 
+// A flaky mobile connection should not kill the whole boot: try each GLB up to `attempts` times.
+export async function loadWithRetry(loader, url, attempts = 3, delayMs = 400) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await loader.loadAsync(url);
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) await new Promise((res) => setTimeout(res, delayMs * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 export async function loadTaxiModels(onProgress, base) {
   const loader = new GLTFLoader();
   const total = MODEL_NAMES.length;
   let done = 0;
   const entries = await Promise.all(MODEL_NAMES.map(async (name) => {
-    const gltf = await loader.loadAsync(modelUrl(name, base));
+    const gltf = await loadWithRetry(loader, modelUrl(name, base));
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
         o.castShadow = true;
