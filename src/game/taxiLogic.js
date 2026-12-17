@@ -198,16 +198,20 @@ export function selectPaint(save, colorId) {
 }
 
 // Derived driving parameters from the garage upgrades (upgrades really change the car).
-export function carParams(upgrades = {}) {
+export function carParams(upgrades = {}, { maxSpeed = CAR.maxSpeed } = {}) {
   const lvl = (k) => {
     const def = UPGRADES[k];
     return Math.max(0, Math.min(def.levels, Math.floor(+(upgrades[k] || 0))));
   };
   const e = lvl('engine'), b = lvl('brakes'), h = lvl('handling');
+  const top = maxSpeed * (1 + 0.06 * e);
+  const accel = CAR.accel * (1 + 0.08 * e);
   return {
     ...CAR,
-    maxSpeed: CAR.maxSpeed * (1 + 0.06 * e),
-    accel: CAR.accel * (1 + 0.08 * e),
+    maxSpeed: top,
+    accel,
+    // linear drag caps the speed at accel / drag: on the motorway it must not stop the taxi below its top speed
+    drag: Math.min(CAR.drag, accel / (top * 1.15)),
     brake: CAR.brake * (1 + 0.10 * b),
     grip: CAR.grip * (1 + 0.08 * h),
     steerMax: CAR.steerMax * (1 + 0.03 * h),
@@ -242,6 +246,13 @@ export const TOW_FEE = 35;
 export const SPEED_TOLERANCE = 3;       // km/h a speed camera tolerates
 export const PAR_SPEED = 8;             // m/s average city speed a passenger expects
 export const PAR_EXTRA = 20;            // seconds of slack per trip
+export const INTERCITY_BASE = 45;       // Festpreis for a ride to another city: base ...
+export const INTERCITY_PER_KM = 0.27;   // ... plus euro per real motorway kilometre (rounded to 5 €)
+
+// Fixed price agreed before a long-distance ride (the taximeter does not run).
+export function intercityFare(km) {
+  return Math.round((INTERCITY_BASE + INTERCITY_PER_KM * Math.max(0, km)) / 5) * 5;
+}
 
 export function round2(v) {
   return Math.round(v * 100) / 100;
@@ -310,6 +321,8 @@ export function createDay({ city = 'training' } = {}) {
     violations: 0,
     speeding: 0,
     meters: 0,
+    autobahnMeters: 0,
+    intercity: 0,
     ratings: [],
     trip: null,
     ended: false,
@@ -322,7 +335,8 @@ export function registerPickup(state, info) {
     ...info,
     estimate: info.estimate != null ? info.estimate : estimateFare(info.pathMeters || 0),
     par: info.par != null ? info.par : computePar(info.pathMeters || 0),
-    meter: METER_BASE,
+    fixed: info.fixed != null ? round2(info.fixed) : null,
+    meter: info.fixed != null ? round2(info.fixed) : METER_BASE,
     meters: 0,
     waitSeconds: 0,
     elapsed: 0,
@@ -344,7 +358,8 @@ export function tickDay(state, dt, moved = 0, speed = 0) {
     t.elapsed += dt;
     t.meters += Math.max(0, moved);
     if (Math.abs(speed) < METER_WAIT_SPEED) t.waitSeconds += dt;
-    t.meter = round2(METER_BASE + (t.meters / 1000) * METER_PER_KM + (t.waitSeconds / 60) * METER_WAIT_PER_MIN);
+    t.meter = t.fixed != null ? t.fixed
+      : round2(METER_BASE + (t.meters / 1000) * METER_PER_KM + (t.waitSeconds / 60) * METER_WAIT_PER_MIN);
   }
   return state;
 }
@@ -418,6 +433,7 @@ export function completeTrip(state) {
   state.tips = round2(state.tips + tip);
   state.money = round2(state.money + fare + tip);
   state.deliveries += 1;
+  if (t.intercity) state.intercity += 1;
   state.ratings.push(stars);
   state.trip = null;
   return { fare, tip, total: round2(fare + tip), stars, meters: t.meters, elapsed: t.elapsed };
@@ -442,6 +458,8 @@ export function daySummary(state) {
     violations: state.violations,
     speeding: state.speeding,
     km: Math.round(state.meters / 100) / 10,
+    autobahnKm: Math.round((state.autobahnMeters || 0) / 100) / 10,
+    intercity: state.intercity || 0,
     minutes: Math.round(state.elapsed / 60),
     rating: averageRating(state.ratings),
     total: round2(state.money),

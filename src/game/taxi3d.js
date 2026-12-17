@@ -11,6 +11,7 @@ import { updateWheels, WHEEL_RADIUS, DEFAULT_PAINT, mulberry32 } from './taxiLog
 import { cityCameraClearance } from './roadNet.js';
 import { createTraffic, spawnTraffic, stepTraffic as stepTrafficNet, collidePlayer } from './trafficNet.js';
 import { buildCityMeshes } from './cityMesh.js';
+import { SIGN_NAMES, portalSign } from './autobahn.js';
 import {
   instantiateModel, findNode, applyPaint, createTaxiInstance,
   TRAFFIC_MODELS, PASSENGER_MODELS,
@@ -634,6 +635,12 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     clearOcclusion();
     clearTraffic();
     activeCity = city;
+    // see further on the open motorway than between town houses
+    const fog = (city.meta && city.meta.fog) || [70, 155];
+    scene.fog.near = fog[0];
+    scene.fog.far = fog[1];
+    camera.far = Math.max(260, fog[1] + 30);
+    camera.updateProjectionMatrix();
     if (city.kind === 'grid') {
       disposeOsmCity();
       gridGroup.visible = true;
@@ -643,7 +650,13 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     }
     disposeOsmCity();
     gridGroup.visible = false;
-    const meshes = buildCityMeshes(city, { lowPower: !shadowsOn });
+    const sign = portalSign(city.id);
+    const meshes = buildCityMeshes(city, {
+      lowPower: !shadowsOn,
+      cityName: (id) => SIGN_NAMES[id] || id,
+      portalLabel: sign ? sign.lines : null,
+      portalRoad: sign ? sign.road : null,
+    });
     const group = new THREE.Group();
     group.name = 'osm';
     group.add(meshes.group);

@@ -161,6 +161,9 @@ export function decodeCityData(json) {
     fuel: (json.fuel || []).map(([x, z, n]) => ({ x: x / 10, z: z / 10, name: nm(n) })),
     places: (json.places || []).map(([x, z, n, kind]) => ({ x: x / 10, z: z / 10, name: nm(n), kind })),
     start: json.start ? { x: json.start[0] / 10, z: json.start[1] / 10 } : null,
+    portal: json.portal ? {
+      x: json.portal[0] / 10, z: json.portal[1] / 10, hx: json.portal[2] / 1000, hz: json.portal[3] / 1000, name: nm(json.portal[4]),
+    } : null,
   };
 }
 
@@ -250,6 +253,7 @@ export function buildCity(data, opts = {}) {
     spots: [],
     fuel: [],
     meta: opts.meta || data.meta || {},
+    portal: data.portal || null,
   };
 
   // Traffic-light groups: approaches roughly parallel to the junction's main road share phase 'NS'.
@@ -623,6 +627,7 @@ export function cityCameraClearance(city, ax, az, bx, bz, pad = 0) {
   const walls = city.wallHash.query(Math.min(ax, bx), Math.min(az, bz), Math.max(ax, bx), Math.max(az, bz), []);
   let best = 1;
   for (const w of walls) {
+    if (city.buildings[w.b] && city.buildings[w.b].h < 2) continue; // crash barriers are below the camera
     const t = segmentIntersectT(ax, az, bx, bz, w.ax, w.az, w.bx, w.bz);
     if (t != null && t < best) best = t;
   }
@@ -756,6 +761,8 @@ function chooseStart(city, hint) {
 
 // Distance from the centreline to the middle of the right-hand lane.
 export function laneOffset(e) {
+  // motorway carriageways: keep right ("Rechtsfahrgebot"), the inner lanes are for overtaking
+  if (e.oneway && e.cls === 'motorway') return e.width / 2 - 1.9;
   return e.oneway ? 0 : Math.min(2.4, e.width / 4);
 }
 

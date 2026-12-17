@@ -65,8 +65,8 @@ function PassengerCard({ snap, t, lang, rtl }) {
           <span className="hud-card-value">{trip.dest}</span>
         </div>
         <div className="hud-card-row">
-          <span className="hud-card-label">{t('taxi.sim.meter')}</span>
-          <span className="hud-card-fare hud-meter" data-hud="meter"><IconCoin size={16} /> {euro(trip.meter, lang)} €</span>
+          <span className="hud-card-label">{trip.fixed ? t('taxi.travel.fixed') : t('taxi.sim.meter')}</span>
+          <span className={`hud-card-fare hud-meter ${trip.fixed ? 'is-fixed' : ''}`} data-hud="meter"><IconCoin size={16} /> {euro(trip.meter, lang)} €</span>
         </div>
         {trip.dist != null ? (
           <div className="hud-nav-pill">
@@ -100,8 +100,8 @@ function PassengerCard({ snap, t, lang, rtl }) {
         <span className="hud-card-value">{offer.dest}</span>
       </div>
       <div className="hud-card-row">
-        <span className="hud-card-label">{t('taxi.hud.expectedFare')}</span>
-        <span className="hud-card-fare"><IconCoin size={16} /> ~{euro(offer.fare, lang)} €</span>
+        <span className="hud-card-label">{offer.fixed ? t('taxi.travel.fixed') : t('taxi.hud.expectedFare')}</span>
+        <span className={`hud-card-fare ${offer.fixed ? 'is-fixed' : ''}`} data-hud="offer-fare"><IconCoin size={16} /> {offer.fixed ? '' : '~'}{euro(offer.fare, lang)} €</span>
       </div>
       {holding ? (
         <div className="hud-hold">
@@ -141,7 +141,7 @@ export default function TaxiHud({
 }) {
   const fuelPct = snap.fuelCap > 0 ? Math.max(0, Math.min(1, snap.fuel / snap.fuelCap)) : 0;
   const fuelClass = fuelPct > 0.35 ? 'is-good' : fuelPct > 0.15 ? 'is-mid' : 'is-bad';
-  const over = snap.limit && snap.speedKmh > snap.limit + 3;
+  const over = !snap.unlimited && snap.limit && snap.speedKmh > snap.limit + 3;
   const nitroPct = snap.nitroCap > 0 ? Math.max(0, Math.min(1, snap.nitroLeft / snap.nitroCap)) : 0;
   const nitroReady = snap.nitroLeft >= 1;
   const speedNum = formatNum(Math.abs(Math.round(snap.speedKmh || 0)), lang);
@@ -186,8 +186,19 @@ export default function TaxiHud({
 
       <PassengerCard snap={snap} t={t} lang={lang} rtl={rtl} />
 
+      {snap.autobahn ? (
+        <div className="hud-autobahn" data-hud="autobahn" dir="ltr">
+          <span className="hud-autobahn-road">{snap.autobahn.road}</span>
+          <span className="hud-autobahn-to">{t(`taxi.cities.${snap.autobahn.to}.name`)}</span>
+          <strong className="hud-autobahn-km">{t('taxi.travel.kmLeft', { n: formatNum(snap.autobahn.km, lang) })}</strong>
+        </div>
+      ) : null}
+      {snap.traveling ? <div className="hud-traveling" data-hud="traveling">{t('taxi.travel.loading')}</div> : null}
+
       <div className="hud-speed" data-hud="speed">
-        {snap.limit ? (
+        {snap.unlimited ? (
+          <div className="hud-limit is-unlimited" data-hud="limit" title={t('taxi.travel.noLimit')} aria-label={t('taxi.travel.noLimit')} />
+        ) : snap.limit ? (
           <div className={`hud-limit ${over ? 'is-over' : ''}`} data-hud="limit" title={t('taxi.sim.limit')}>
             {formatNum(snap.limit, lang)}
           </div>

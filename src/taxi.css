@@ -3116,3 +3116,52 @@
 .city-card.is-locked .city-state { color: #94a3b8; }
 .career-row { margin: 0 0 14px; color: #cbd5e1; font-weight: 700; }
 .btn.is-unaffordable:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* ---------- Autobahn ---------- */
+/* German sign 282 "end of all restrictions": white disc, thin grey rim, diagonal black stripes */
+.hud-limit.is-unlimited {
+  border: 3px solid #9ca3af;
+  background:
+    repeating-linear-gradient(135deg, transparent 0 7px, #111827 7px 9px, transparent 9px 11px) center / 70% 70% no-repeat,
+    #ffffff;
+}
+.hud-autobahn {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px 6px 6px;
+  border-radius: 10px;
+  border: 2px solid #ffffff;
+  background: #1f5fbf;
+  color: #ffffff;
+  font-weight: 800;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.hud-autobahn-road {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #1f5fbf;
+  font-weight: 900;
+}
+.hud-autobahn-km { font-variant-numeric: tabular-nums; }
+.hud-traveling {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 12px 22px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.82);
+  color: #ffffff;
+  font-weight: 800;
+  pointer-events: none;
+}
+.hud-card-fare.is-fixed { color: #60a5fa; }
+.hud-passenger .hud-ring-dot.is-long { background: #3b82f6; }

@@ -29,6 +29,11 @@ function endNode(city, edgeIdx, dir) {
   return dir === 1 ? e.b : e.a;
 }
 
+function atPortal(city, ni) {
+  const p = city.portal, n = city.nodes[ni];
+  return !!p && Math.hypot(n.x - p.x, n.z - p.z) < 6;
+}
+
 // Choose the next edge out of the node at the end of (edge, dir).
 export function chooseNext(city, edgeIdx, dir, rng) {
   const ni = endNode(city, edgeIdx, dir);
@@ -97,7 +102,14 @@ export function trafficPose(city, t, sOverride) {
 }
 
 export function createTraffic(city, rng) {
-  return { city, rng, cars: [], time: 0, nextId: 0 };
+  const m = city.meta || {};
+  return {
+    city, rng, cars: [], time: 0, nextId: 0,
+    maxSpeed: m.trafficMax || TRAFFIC_MAX_SPEED,
+    far: m.trafficFar || TRAFFIC_FAR,
+    nearMin: m.trafficNearMin || TRAFFIC_NEAR_MIN,
+    nearMax: m.trafficNearMax || TRAFFIC_NEAR_MAX,
+  };
 }
 
 function freeAt(state, x, z, ignore) {
@@ -109,7 +121,7 @@ function freeAt(state, x, z, ignore) {
 }
 
 // Put car t on a random edge between minD and maxD metres (straight line) from the player.
-export function relocate(state, t, player, minD = TRAFFIC_NEAR_MIN, maxD = TRAFFIC_NEAR_MAX) {
+export function relocate(state, t, player, minD = state.nearMin ?? TRAFFIC_NEAR_MIN, maxD = state.nearMax ?? TRAFFIC_NEAR_MAX) {
   const { city, rng } = state;
   const pool = [];
   for (const e of city.edges) {
@@ -150,6 +162,8 @@ export function spawnTraffic(state, specs, player) {
   state.cars.length = 0;
   for (const sp of specs) {
     const t = {
+      // motorway traffic cruises at its own pace (80-100% of the cap); in towns everyone follows the limit
+      pace: (state.maxSpeed ?? TRAFFIC_MAX_SPEED) > 20 ? 0.8 + state.rng() * 0.2 : 1,
       id: ++state.nextId, model: sp.model, colliderR: sp.colliderR || 1.45, wheelR: sp.wheelR || 0.34,
       edge: 0, dir: 1, s: 0, next: null, curve: null, prevCurve: null,
       speed: 8, cur: 0, stun: 0, blocked: 0, ghost: 0, honkAt: -10, x: 0, z: 0, yaw: 0, moved: 0,
@@ -161,9 +175,11 @@ export function spawnTraffic(state, specs, player) {
   return state.cars;
 }
 
-function targetSpeed(city, t) {
-  const e = city.edges[t.edge];
-  return Math.min(TRAFFIC_MAX_SPEED, (e.speed / 3.6) * 0.9);
+function targetSpeed(state, t) {
+  const e = state.city.edges[t.edge];
+  // buses and lorries are slower; on the motorway every car keeps its own cruising speed
+  const own = (t.model === 'bus' ? 0.75 : 1) * (t.pace || 1);
+  return Math.min((state.maxSpeed ?? TRAFFIC_MAX_SPEED) * own, (e.speed / 3.6) * 0.9);
 }
 
 // Distance along the current edge where this car must stop (red light / car ahead / taxi).
@@ -230,6 +246,10 @@ function advance(state, t, dist) {
   while (t.s >= city.edges[t.edge].len && guard++ < 6) {
     const over = t.s - city.edges[t.edge].len;
     if (!t.next) { t.s = city.edges[t.edge].len - 0.01; t.cur = 0; break; }
+    // at the map's motorway portal cars drive on out of town instead of turning round in the taxi's way
+    if (t.next.edge === t.edge && atPortal(city, endNode(city, t.edge, t.dir))) {
+      t.s = city.edges[t.edge].len - 0.01; t.leave = true; break;
+    }
     t.prevCurve = t.curve;
     t.edge = t.next.edge;
     t.dir = t.next.dir;
@@ -245,7 +265,9 @@ export function stepTraffic(state, dt, sigTime, player, honkCb) {
   state.time += dt;
   for (const t of state.cars) {
     const fdx = t.x - player.x, fdz = t.z - player.z;
-    if (fdx * fdx + fdz * fdz > TRAFFIC_FAR * TRAFFIC_FAR) {
+    const far = state.far ?? TRAFFIC_FAR;
+    if (t.leave || fdx * fdx + fdz * fdz > far * far) {
+      t.leave = false;
       relocate(state, t, player);
       continue;
     }
@@ -257,7 +279,7 @@ export function stepTraffic(state, dt, sigTime, player, honkCb) {
       continue;
     }
     const cons = constraint(state, t, sigTime, player);
-    let target = targetSpeed(city, t);
+    let target = targetSpeed(state, t);
     const e = city.edges[t.edge];
     if (t.curve && t.curve.turn > 0.15 && e.len - t.s < 14) target = Math.min(target, TURN_SPEED);
     let allow = Infinity;

@@ -385,6 +385,9 @@ export function bakeCity(raw, cfg, id) {
     }
   }
 
+  // Motorway portal: where a main road leaves the map towards the Autobahn (cfg.autobahn.dir).
+  const portal = findPortal(nodes, rawEdges, verts, usedV, cfg, half);
+
   const out = {
     format: 'kingtaxi-city-1',
     id,
@@ -404,13 +407,43 @@ export function bakeCity(raw, cfg, id) {
     water,
     fuel,
     places,
+    ...(portal ? { portal: [Math.round(portal.x * 10), Math.round(portal.z * 10), Math.round(portal.hx * 1000), Math.round(portal.hz * 1000), nm(portal.name)] } : {}),
   };
   const stats = {
+    portal: portal ? `${portal.name || '?'} (${Math.round(portal.x)}, ${Math.round(portal.z)})` : null,
     nodes: out.nodes.length, edges: out.edges.length, buildings: buildings.length, droppedBuildings: dropped,
     signals: nodes.filter((n) => n.signal).length, fuel: fuel.length, places: places.length,
     parks: parks.length, water: water.length,
   };
   return { out, stats };
+}
+
+const DIRS = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] };
+const PORTAL_RANK = { trunk: 5, primary: 4, secondary: 3, tertiary: 2 };
+
+// A two-way main road that ends at the map border on the motorway side of town.
+export function findPortal(nodes, rawEdges, verts, usedV, cfg, half) {
+  const dir = cfg.autobahn && DIRS[cfg.autobahn.dir];
+  if (!dir) return null;
+  const degree = new Map();
+  for (const e of rawEdges) for (const v of [e.a, e.b]) degree.set(v, (degree.get(v) || 0) + 1);
+  let best = null;
+  for (const e of rawEdges) {
+    if (e.oneway || !PORTAL_RANK[e.cls]) continue;
+    for (const [v, inner] of [[e.a, e.mid[0] || verts[e.b]], [e.b, e.mid[e.mid.length - 1] || verts[e.a]]]) {
+      const p = verts[v];
+      if (degree.get(v) !== 1 || !String(p.key).startsWith('b')) continue; // dead end created by the map border
+      const facing = (p.x * dir[0] + p.z * dir[1]) / half;                    // 1 = right on the wanted side
+      if (facing < 0.9) continue;
+      const score = facing * 4 + PORTAL_RANK[e.cls] - Math.abs(p.x * dir[1] + p.z * dir[0]) / half;
+      if (!best || score > best.score) {
+        const hx = p.x - inner.x, hz = p.z - inner.z;
+        const l = Math.hypot(hx, hz) || 1;
+        best = { score, x: p.x, z: p.z, hx: hx / l, hz: hz / l, name: e.name };
+      }
+    }
+  }
+  return best;
 }
 
 function flat(pts) {

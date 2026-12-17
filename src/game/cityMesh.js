@@ -123,17 +123,51 @@ function extrude(mb, b, wallColor, roofColor) {
   flatPolygon(mb, pts, y0 + h, roofColor);
 }
 
+// White text on a blue motorway board (needs a DOM canvas; in Node the board stays plain blue).
+function signTexture(lines, road) {
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 256;
+  const x = c.getContext('2d');
+  if (!x) return null;
+  x.fillStyle = '#1f5fbf';
+  x.fillRect(0, 0, 512, 256);
+  x.strokeStyle = '#ffffff';
+  x.lineWidth = 8;
+  x.strokeRect(10, 10, 492, 236);
+  // road number badge
+  x.fillStyle = '#ffffff';
+  x.fillRect(24, 26, 96, 54);
+  x.fillStyle = '#1f5fbf';
+  x.font = 'bold 40px sans-serif';
+  x.textAlign = 'center';
+  x.textBaseline = 'middle';
+  x.fillText(road, 72, 54);
+  x.fillStyle = '#ffffff';
+  x.textAlign = 'left';
+  lines.slice(0, 3).forEach((line, i) => {
+    x.font = `bold ${i === 0 ? 46 : 38}px sans-serif`;
+    x.fillText(line, 30, 120 + i * 56, 452);
+  });
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
 // Build every static mesh for an OSM city. Returns { group, props, lights, dispose }.
 export function buildCityMeshes(city, opts = {}) {
   const group = new THREE.Group();
   group.name = `city:${city.id}`;
   const lowPower = !!opts.lowPower;
+  const motorway = city.kind === 'autobahn';
 
   // ground
   const size = city.half * 2 + 400;
   const ground = new THREE.Mesh(
     new THREE.PlaneGeometry(size, size),
-    new THREE.MeshStandardMaterial({ color: 0x8d9a86, roughness: 1 }),
+    new THREE.MeshStandardMaterial({ color: motorway ? 0x7d9c5c : 0x8d9a86, roughness: 1 }),
   );
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = -0.02;
@@ -156,10 +190,33 @@ export function buildCityMeshes(city, opts = {}) {
   const side = new MeshBuilder();
   const road = new MeshBuilder();
   const marks = new MeshBuilder();
+  const shoulder = new THREE.Color('#8f9583');
   for (const e of city.edges) {
-    ribbon(side, e.pts, e.width + 3.4, ROAD_Y - 0.04, walk);
-    ribbon(side, e.pts, e.width + 0.5, ROAD_Y - 0.03, kerbLine);
+    if (e.cls === 'motorway') {
+      // hard shoulder instead of a sidewalk
+      ribbon(side, e.pts, e.width + 3, ROAD_Y - 0.03, shoulder);
+    } else {
+      ribbon(side, e.pts, e.width + 3.4, ROAD_Y - 0.04, walk);
+      ribbon(side, e.pts, e.width + 0.5, ROAD_Y - 0.03, kerbLine);
+    }
     ribbon(road, e.pts, e.width, ROAD_Y, asphalt);
+  }
+  // motorway markings: solid edge lines and dashed lane dividers (three lanes)
+  for (const e of city.edges) {
+    if (e.cls !== 'motorway' || e.turn) continue;
+    const h = e.width / 2 - 0.35;
+    const shift = (pts, d) => pts.map((q, k) => {
+      const p = edgePoint(e, e.cum[k]);
+      return { x: q.x + p.rx * d, z: q.z + p.rz * d };
+    });
+    ribbon(marks, shift(e.pts, h), 0.2, ROAD_Y + 0.01, white);
+    ribbon(marks, shift(e.pts, -h), 0.2, ROAD_Y + 0.01, white);
+    for (let s = 6; s + 6 <= e.len - 6; s += 18) {
+      const p = edgePoint(e, s), q = edgePoint(e, s + 6);
+      for (const d of [-e.width / 6, e.width / 6]) {
+        ribbon(marks, [{ x: p.x + p.rx * d, z: p.z + p.rz * d }, { x: q.x + q.rx * d, z: q.z + q.rz * d }], 0.15, ROAD_Y + 0.01, white);
+      }
+    }
   }
   for (const n of city.nodes) {
     if (n.degree === 2 && !n.signal) continue;
@@ -221,6 +278,13 @@ export function buildCityMeshes(city, opts = {}) {
   for (const b of city.buildings) {
     if (b.kind === 'park') continue;
     const r = hash(b.i);
+    if (b.kind === 'barrier') {
+      // galvanised crash barrier
+      wall.set('#b9bec4');
+      roof.set('#d5d9dd');
+      extrude(bld, b, wall, roof);
+      continue;
+    }
     if (b.kind === 1 || b.kind === 'church') wall.set(CHURCH); else wall.set(FACADES[Math.floor(r * FACADES.length)]);
     roof.set(ROOFS[Math.floor(hash(b.i + 7919) * ROOFS.length)]);
     extrude(bld, b, wall, roof);
@@ -275,21 +339,35 @@ export function buildCityMeshes(city, opts = {}) {
     if (!props.has(name)) props.set(name, []);
     props.get(name).push({ x, y: WALK_Y, z, ry, s });
   };
-  const spacing = lowPower ? 34 : 24;
+  const spacing = lowPower ? 44 : 26;
+  if (motorway) {
+    // open country: scattered trees beyond the barriers, no street lamps
+    for (const e of city.edges) {
+      if (e.cls !== 'motorway' || e.turn) continue;
+      for (let s = 20, k = 0; s < e.len - 20; s += lowPower ? 70 : 45, k++) {
+        const p = edgePoint(e, s);
+        const r = hash(e.i * 977 + k);
+        if (r > 0.7) continue;
+        const d = e.width / 2 + 9 + r * 30;
+        put(r < 0.35 ? 'tree' : 'tree_round', p.x + p.rx * d, p.z + p.rz * d, r * 6.28, 1 + r * 0.6);
+      }
+    }
+  }
   for (const e of city.edges) {
-    if (e.cls === 'service') continue;
+    if (e.cls === 'service' || motorway) continue;
     const na = city.nodes[e.a], nb = city.nodes[e.b];
     const s0 = na.radius + 4, s1 = e.len - nb.radius - 4;
     let k = 0;
     for (let s = s0 + spacing / 2; s < s1; s += spacing, k++) {
       const p = edgePoint(e, s);
-      for (const side of [1, -1]) {
+      // a one-way carriageway (half of a boulevard) only gets furniture on its outer, right-hand kerb
+      for (const side of e.oneway ? [1] : [1, -1]) {
         const off = e.width / 2 + 1.25;
         const x = p.x + p.rx * side * off, z = p.z + p.rz * side * off;
         if (insideBuilding(city, x, z)) continue;
         const yaw = Math.atan2(-p.rx * side, -p.rz * side);
         const r = hash(e.i * 131 + k * 7 + (side > 0 ? 1 : 0));
-        if ((k + (side > 0 ? 0 : 1)) % 2 === 0) put('street_lamp', x, z, yaw);
+        if ((k + (side > 0 || e.oneway ? 0 : 1)) % 2 === 0) put('street_lamp', x, z, yaw);
         else if (r < 0.55) put(r < 0.3 ? 'tree' : 'tree_round', x, z, r * 6.28, 0.8 + r * 0.4);
       }
     }
@@ -314,11 +392,47 @@ export function buildCityMeshes(city, opts = {}) {
     }
   }
 
+  // blue motorway signs: distance boards along the Autobahn, and the entrance sign at a city's portal
+  const boards = [];
+  for (const sg of city.signs || []) {
+    const lines = [`${opts.cityName ? opts.cityName(sg.target) : sg.target}  ${sg.km} km`];
+    for (const ex of sg.exits || []) lines.push(`${ex.name}  ${ex.km} km`);
+    boards.push({ x: sg.x, z: sg.z, yaw: sg.yaw, lines, road: city.name, w: 7, h: 3.2, y: 3.4 });
+  }
+  if (city.portal && opts.portalLabel) {
+    const p = city.portal;
+    // on the right-hand side for a taxi driving out of town, facing it
+    const x = p.x - p.hx * 30 - p.hz * 6, z = p.z - p.hz * 30 + p.hx * 6;
+    boards.push({ x, z, yaw: Math.atan2(-p.hx, -p.hz), lines: opts.portalLabel, road: opts.portalRoad || 'A', w: 5, h: 2.4, y: 2.6 });
+  }
+  if (boards.length) {
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x9aa1a8, roughness: 0.6, metalness: 0.3 });
+    const back = new THREE.MeshStandardMaterial({ color: 0x9aa1a8, roughness: 0.8 });
+    for (const b of boards) {
+      const g = new THREE.Group();
+      const face = new THREE.MeshStandardMaterial({ color: 0x1f5fbf, roughness: 0.5, map: signTexture(b.lines, b.road), emissive: 0x0a1f40, emissiveIntensity: 0.25 });
+      const board = new THREE.Mesh(new THREE.BoxGeometry(b.w, b.h, 0.12), [back, back, back, back, face, back]);
+      board.position.y = b.y + b.h / 2;
+      g.add(board);
+      for (const dx of [-b.w * 0.35, b.w * 0.35]) {
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, b.y + b.h / 2, 8), poleMat);
+        pole.position.set(dx, (b.y + b.h / 2) / 2, -0.1);
+        g.add(pole);
+      }
+      g.position.set(b.x, 0, b.z);
+      g.rotation.y = b.yaw;
+      group.add(g);
+    }
+  }
+
   function dispose() {
     group.traverse((o) => {
       if (o.geometry) o.geometry.dispose();
       const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
-      for (const m of mats) m.dispose();
+      for (const m of mats) {
+        if (m.map) m.map.dispose();
+        m.dispose();
+      }
     });
   }
 

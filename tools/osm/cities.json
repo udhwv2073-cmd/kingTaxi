@@ -1,6 +1,6 @@
 {
-  "weimar": { "name": "Weimar", "center": [50.9795, 11.3270], "half": 800 },
-  "berlin": { "name": "Berlin Mitte", "center": [52.5190, 13.3960], "half": 900 },
+  "weimar": { "name": "Weimar", "center": [50.9795, 11.3270], "half": 800, "autobahn": { "dir": "south", "road": "A4" } },
+  "berlin": { "name": "Berlin Mitte", "center": [52.5190, 13.3955], "half": 1400, "autobahn": { "dir": "south", "road": "A100" } },
   "hamburg": { "name": "Hamburg Altstadt", "center": [53.5490, 9.9950], "half": 850 },
   "muenchen": { "name": "München Altstadt", "center": [48.1372, 11.5755], "half": 850 },
   "koeln": { "name": "Köln Altstadt", "center": [50.9395, 6.9560], "half": 850 },

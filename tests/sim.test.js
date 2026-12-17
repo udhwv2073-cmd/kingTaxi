@@ -498,28 +498,52 @@ test('bakeCity brings petrol stations from just outside onto edge streets', () =
   assert.ok(city.fuel[0].x > 150, 'placed on the side the station really is');
 });
 
-test('baked Weimar: a connected old town with real streets, landmarks and fuel', () => {
-  const file = path.join(ROOT, 'public', 'cities', 'weimar.json');
-  const raw = fs.readFileSync(file, 'utf8');
-  assert.ok(raw.length < 2e6, `file size ${raw.length}`);
-  const json = JSON.parse(raw);
-  assert.match(json.attribution, /OpenStreetMap/);
-  const c = buildCity(decodeCityData(json), { kind: 'osm' });
-  assert.ok(c.edges.length > 200 && c.buildings.length > 1000);
-  assert.ok(c.fuel.length >= 1, 'somewhere to refuel');
-  assert.ok(c.signalNodes.length >= 5);
-  assert.ok(c.spots.length > 300);
-  assert.ok(c.spots.filter((s) => s.place).length > 20, 'named destinations');
-  assert.ok(!circleHitsWalls(c, c.start.x, c.start.z, CAR_RADIUS), 'start is clear');
-  const names = new Set(c.edges.map((e) => e.name));
-  for (const street of ['Goetheplatz', 'Marktstraße', 'Frauentorstraße']) assert.ok(names.has(street), street);
-  const places = new Set(c.places.map((p) => p.name));
-  for (const place of ['Goethe-Wohnhaus', 'Goethe-Schiller-Denkmal']) assert.ok(places.has(place), place);
-  for (let i = 0; i < 40; i++) {
-    const a = c.nodes[(i * 37) % c.nodes.length], b = c.nodes[(i * 91 + 5) % c.nodes.length];
-    assert.ok(findRoute(c, a, b), `route ${a.i} -> ${b.i}`);
-  }
-  for (const f of c.fuel) assert.ok(findRoute(c, c.start, f), 'fuel reachable');
+const BAKED = {
+  weimar: { streets: ['Goetheplatz', 'Marktstraße', 'Frauentorstraße'], places: ['Goethe-Wohnhaus', 'Goethe-Schiller-Denkmal'], oneway: [] },
+  berlin: {
+    streets: ['Unter den Linden', 'Friedrichstraße', 'Karl-Liebknecht-Straße', 'Leipziger Straße'],
+    places: ['Brandenburger Tor', 'Berliner Fernsehturm', 'Alexanderplatz', 'Berliner Dom', 'Rotes Rathaus'],
+    oneway: ['Karl-Liebknecht-Straße'], // dual carriageway: separate one-way roads each way
+  },
+};
+for (const [id, want] of Object.entries(BAKED)) {
+  test(`baked ${id}: connected real streets, landmarks and fuel`, () => {
+    const entry = cityEntry(id);
+    assert.equal(entry.status, 'ready');
+    const raw = fs.readFileSync(path.join(ROOT, 'public', entry.file), 'utf8');
+    assert.ok(raw.length < 2e6, `file size ${raw.length}`);
+    const json = JSON.parse(raw);
+    assert.match(json.attribution, /OpenStreetMap/);
+    const c = buildCity(decodeCityData(json), { kind: 'osm' });
+    assert.ok(c.edges.length > 200 && c.buildings.length > 1000);
+    assert.ok(c.fuel.length >= 1, 'somewhere to refuel');
+    assert.ok(c.signalNodes.length >= 5);
+    assert.ok(c.spots.length > 300);
+    assert.ok(c.spots.filter((s) => s.place).length > 20, 'named destinations');
+    assert.ok(!circleHitsWalls(c, c.start.x, c.start.z, CAR_RADIUS), 'start is clear');
+    assert.ok(c.edges[c.start.edge].speed >= 30, 'the day starts on a normal street');
+    const names = new Set(c.edges.map((e) => e.name));
+    for (const street of want.streets) assert.ok(names.has(street), street);
+    for (const street of want.oneway) assert.ok(c.edges.filter((e) => e.name === street).every((e) => e.oneway), `${street} one-way carriageways`);
+    const places = new Set(c.places.map((p) => p.name));
+    for (const place of want.places) assert.ok(places.has(place), place);
+    for (let i = 0; i < 40; i++) {
+      const a = c.nodes[(i * 37) % c.nodes.length], b = c.nodes[(i * 91 + 5) % c.nodes.length];
+      assert.ok(findRoute(c, a, b), `route ${a.i} -> ${b.i}`);
+    }
+    for (const f of c.fuel) assert.ok(findRoute(c, c.start, f), 'fuel reachable');
+  });
+}
+
+test('bakeCity reads water multipolygon relations (rivers like the Spree)', () => {
+  const osm = syntheticOsm();
+  const strip = (z0, z1) => [ll(-250, z0), ll(250, z0), ll(250, z1), ll(-250, z1), ll(-250, z0)];
+  osm.elements.push({
+    type: 'relation', id: 900, tags: { type: 'multipolygon', natural: 'water', water: 'river', name: 'Spree' },
+    members: [{ type: 'way', role: 'outer', geometry: strip(100, 140) }, { type: 'way', role: 'inner', geometry: strip(110, 120) }],
+  });
+  const { stats } = bakeCity(osm, { name: 'Synth', center: [LAT0, LON0], half: 300 }, 'synth');
+  assert.equal(stats.water, 1);
 });
 
 test('city meshes: every flat surface (roads, sidewalks, markings, roofs) faces up so it is not culled', () => {

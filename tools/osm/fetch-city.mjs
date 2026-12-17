@@ -36,6 +36,7 @@ const query = `[out:json][timeout:180];
   nwr["name"]["historic"~"^(monument|memorial|castle)$"](${b});
   way["leisure"="park"](${b});
   way["natural"="water"](${b});
+  relation["natural"="water"](${b});
   way["waterway"="river"](${b});
 );
 out body geom;`;

@@ -11,13 +11,17 @@ import {
   createCar, createDay, carParams, nitroCapacity, refillNitro, estimateFare, computePar, stepCar,
   registerPickup, registerCollision, registerViolation, registerSpeeding, registerFuel, registerTow, tickDay,
   completeTrip, tripMood, daySummary, addDayToCareer, fuelUse, fuelPower, refuelAmount, round2,
-  mulberry32, defaultSave,
+  mulberry32, defaultSave, intercityFare, CAR,
 } from './taxiLogic.js';
 import { ringCategory, ringColor, navigationInfo } from './taxiCity.js';
 import {
   CAR_RADIUS, collideCity, findRoute, choosePassengerOn, speedLimitAt, signalViolation, cameraPassed,
-  nearestFuel, nearestEdge,
+  nearestFuel, nearestEdge, edgePoint, laneOffset,
 } from './roadNet.js';
+import {
+  linksFrom, otherEnd, endFor, autobahnId, leavingEnd, autobahnEntry, kmLeft, AUTOBAHN_LENGTH, MEDIAN, CARRIAGEWAY, NO_LIMIT,
+} from './autobahn.js';
+import { CITY_LANDMARKS } from './cityCatalog.js';
 import { trainingCity } from './gridCity.js';
 import { readKeyboardKeys, gamepadInput, steerFromGamma, smoothSteer, clamp } from './taxiControls.js';
 import { TILT_RANGE } from './taxiUi.js';
@@ -37,6 +41,9 @@ export const LOW_FUEL = 5;             // litres: warning
 export const TOO_FAST_MARGIN = 10;     // km/h over the limit before a passenger complains
 export const TOO_FAST_AFTER = 2;       // seconds of speeding before the complaint
 export const TOO_FAST_COOLDOWN = 8;
+export const PORTAL_ZONE = 16;         // metres around a city's motorway portal where the taxi leaves town
+export const INTERCITY_CHANCE = 0.12;  // share of new passengers who want to go to another city
+export const ARRIVAL_SPEED = 12;       // m/s the taxi keeps when it comes off / onto the motorway
 
 function emptyInput() {
   return { gas: 0, brake: 0, steer: 0, handbrake: false, nitro: false };
@@ -196,7 +203,7 @@ export function advanceInCity(car, input, dt, P, city, opts = {}) {
 // Navigation
 // ---------------------------------------------------------------------------
 function routeTarget(g) {
-  if (g.day.trip) return g.day.trip.dest;
+  if (g.day.trip) return g.day.trip.intercity && g.day.trip.stage !== 'final' ? g.exitPoint : g.day.trip.dest;
   if (g.offer) return g.offer.pickup;
   return null;
 }
@@ -248,7 +255,7 @@ export function refreshNav(g) {
 }
 
 function syncArrow(g) {
-  if (g.scene && g.scene.setArrow) g.scene.setArrow(g.nav && g.nav.target ? g.nav.target : null);
+  if (g.scene && g.scene.setArrow) g.scene.setArrow(g.nav ? g.nav.ahead || g.nav.target : null);
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +267,44 @@ export function destLabel(kind, key, name, streetKey = null) {
   if (name) return { key: null, text: name };
   if (streetKey) return { key: `taxi.dest.streets.${streetKey}`, text: null };
   return { key: kind === 'place' ? 'taxi.dest.place' : 'taxi.dest.unnamed', text: null };
+}
+
+// Now and then a passenger wants to go to another city: a long ride at an agreed fixed price.
+export const INTERCITY_RING_COLOR = '#3b82f6';
+function pickIntercity(g, pick) {
+  const city = g.city;
+  if (city.kind !== 'osm' || !city.portal) return null;
+  const links = linksFrom(city.id);
+  if (!links.length || g.rng() >= (g.intercityChance ?? INTERCITY_CHANCE)) return null;
+  const link = links[Math.min(links.length - 1, Math.floor(g.rng() * links.length))];
+  const to = otherEnd(link, city.id);
+  const marks = CITY_LANDMARKS[to] || [];
+  if (!marks.length) return null;
+  const landmark = marks[Math.min(marks.length - 1, Math.floor(g.rng() * marks.length))];
+  const exit = exitTarget(city, to);
+  if (!exit) return null;
+  const out = findRoute(city, pick.pickup, exit);
+  const cityMeters = out ? out.meters : 600;
+  const fare = intercityFare(link.km);
+  return {
+    pickup: pick.pickup,
+    dest: exit,
+    destKind: 'intercity',
+    destKey: null,
+    destName: landmark,
+    label: { key: null, text: landmark, cityKey: `taxi.cities.${to}.name` },
+    passengerIndex: pick.passengerIndex,
+    pathPts: out ? out.pts : [pick.pickup, exit],
+    pathMeters: cityMeters + AUTOBAHN_LENGTH,
+    estimate: fare,
+    fixed: fare,
+    intercity: { to, landmark, km: link.km, link: link.id },
+    par: Math.round(cityMeters / 7 + AUTOBAHN_LENGTH / 34 + 150),
+    category: 'long',
+    nameKey: `taxi.passengers.names.${pick.passengerIndex}`,
+    holding: 0,
+    waited: 0,
+  };
 }
 
 export function addOffer(g, { defer = false } = {}) {
@@ -278,6 +323,16 @@ export function addOffer(g, { defer = false } = {}) {
   const pick = choosePassengerOn(g.city, g.car, g.rng, g.city.meta || {});
   if (!pick) return null;
   const category = ringCategory(pick.pathMeters / (g.city.kind === 'grid' ? 1 : 10));
+  const intercity = pickIntercity(g, pick);
+  if (intercity) {
+    g.offer = intercity;
+    updateRoute(g, true);
+    if (g.scene) {
+      g.scene.passengerWait(pick.passengerIndex, pick.pickup);
+      g.scene.setRing({ x: pick.pickup.x, z: pick.pickup.z, color: INTERCITY_RING_COLOR, category: 'long' });
+    }
+    return g.offer;
+  }
   g.offer = {
     pickup: pick.pickup,
     dest: pick.dest,
@@ -304,10 +359,144 @@ export function addOffer(g, { defer = false } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Between cities: motorway portals, long-distance passengers, arriving on another map
+// ---------------------------------------------------------------------------
+// The taxi's physics for the current road type (the motorway allows a higher top speed).
+export function roadParams(g) {
+  const upgrades = (g.save && g.save.upgrades) || {};
+  return carParams(upgrades, { maxSpeed: (g.city.meta && g.city.meta.carMaxSpeed) || CAR.maxSpeed });
+}
+
+// The point to drive to in order to leave the current map towards city `to` (null if there is no way).
+export function exitTarget(city, to) {
+  if (city.kind === 'autobahn') {
+    if (city.link.a !== to && city.link.b !== to) return null;
+    const end = endFor(city.link, to);
+    const E = city.ends[end];
+    const side = end === 'b' ? 1 : -1; // the a->b carriageway is right of the centreline, b->a left
+    const lane = MEDIAN / 2 + CARRIAGEWAY / 2;
+    return { x: E.x - E.ox * 20 + E.rx * side * lane, z: E.z - E.oz * 20 + E.rz * side * lane, exit: to };
+  }
+  const p = city.portal;
+  if (!p || !linksFrom(city.id).some((l) => otherEnd(l, city.id) === to)) return null;
+  return { x: p.x - p.hx * 6, z: p.z - p.hz * 6, exit: to };
+}
+
+// Where a long-distance passenger gets out: the kerb spot of their landmark (or the closest one to it).
+export function landmarkSpot(city, name) {
+  const named = city.spots.find((sp) => sp.place === name);
+  if (named) return named;
+  const pl = city.places.find((p) => p.name === name);
+  const ref = pl || { x: 0, z: 0 };
+  let best = null;
+  for (const sp of city.spots) {
+    const d = Math.hypot(sp.px - ref.x, sp.pz - ref.z);
+    if (!best || d < best.d) best = { sp, d };
+  }
+  return best ? best.sp : null;
+}
+
+// Is the taxi driving off the map (city portal or motorway end)? Returns a travel request or null.
+export function detectTravel(g) {
+  const city = g.city;
+  const car = g.car;
+  const trip = g.day.trip;
+  if (city.kind === 'autobahn') {
+    const end = leavingEnd(city, car);
+    if (!end) return null;
+    return { to: end === 'a' ? city.link.a : city.link.b, from: city.id, kind: 'city' };
+  }
+  const p = city.portal;
+  if (!p) return null;
+  const links = linksFrom(city.id);
+  if (!links.length) return null;
+  const dx = car.x - p.x, dz = car.z - p.z;
+  if (Math.hypot(dx, dz) > PORTAL_ZONE || car.vx * p.hx + car.vz * p.hz < 1) return null;
+  if (trip && !trip.intercity) {
+    // a passenger for this town does not want to go on the motorway
+    if (!(g.portalWarnCd > 0)) {
+      g.portalWarnCd = 4;
+      pushToast(g, 'taxi.travel.stayInTown', null, 'bad');
+    }
+    return null;
+  }
+  const link = (trip && trip.intercity && links.find((l) => otherEnd(l, city.id) === trip.intercity.to)) || links[0];
+  return { to: autobahnId(link), from: city.id, kind: 'autobahn', end: endFor(link, city.id) };
+}
+
+// Put the taxi just inside a city's motorway portal, on the right lane, driving into town.
+function portalPose(city) {
+  const p = city.portal;
+  if (!p) return { ...city.start };
+  const near = nearestEdge(city, p.x - p.hx * 25, p.z - p.hz * 25, 40);
+  if (!near) return { ...city.start };
+  const e = city.edges[near.edge];
+  const q = edgePoint(e, near.s);
+  const inward = (q.tx * -p.hx + q.tz * -p.hz) >= 0 ? 1 : -1;
+  const lane = laneOffset(e);
+  return {
+    x: q.x + q.rx * inward * lane, z: q.z + q.rz * inward * lane,
+    heading: Math.atan2(q.tx * inward, q.tz * inward),
+  };
+}
+
+// The new map (city or motorway) has been loaded: continue the day there.
+export function arriveCity(g, city) {
+  const travel = g.travel || { from: g.city.id };
+  g.travel = null;
+  // a passenger still waiting at the kerb of the old map is simply gone (no penalty)
+  if (g.offer && g.scene) {
+    g.scene.passengerHide();
+    g.scene.setRing(null);
+  }
+  g.offer = null;
+  g.spawnTimer = 0;
+  g.hold = 0;
+  g.holdActive = false;
+  setCity(g, city);
+  g.params = roadParams(g);
+  const pose = city.kind === 'autobahn' ? autobahnEntry(city, endFor(city.link, travel.from)) : portalPose(city);
+  g.car = createCar(pose.x, pose.z, pose.heading, g.car.nitroLeft);
+  g.car.vx = Math.sin(pose.heading) * ARRIVAL_SPEED;
+  g.car.vz = Math.cos(pose.heading) * ARRIVAL_SPEED;
+  g.car.speed = ARRIVAL_SPEED;
+  g.collisionCd = COLLISION_COOLDOWN;
+  g.limit = speedLimitAt(city, g.car.x, g.car.z);
+  g.route = null;
+  g.routeTarget = null;
+  g.routeTimer = 0;
+  g.nav = null;
+
+  const trip = g.day.trip;
+  if (trip && trip.intercity) {
+    if (city.id === trip.intercity.to) {
+      const spot = landmarkSpot(city, trip.intercity.landmark);
+      trip.stage = 'final';
+      trip.dest = spot || { x: city.start.x, z: city.start.z };
+      g.exitPoint = null;
+    } else {
+      trip.stage = city.kind === 'autobahn' ? 'autobahn' : 'out';
+      g.exitPoint = exitTarget(city, trip.intercity.to);
+      if (g.exitPoint) trip.dest = g.exitPoint;
+    }
+    if (g.scene) g.scene.setRing({ x: trip.dest.x, z: trip.dest.z, color: DEST_RING_COLOR });
+  } else {
+    g.exitPoint = null;
+    if (!trip && city.spots.length) addOffer(g, { defer: true });
+  }
+  if (city.kind === 'autobahn') pushToast(g, 'taxi.travel.onAutobahn', { road: city.name }, 'info', 3.2);
+  else pushToast(g, 'taxi.travel.arrived', { cityKey: `taxi.cities.${city.id}.name` }, 'good', 3.2);
+  updateRoute(g, true);
+  syncArrow(g);
+  return g.car;
+}
+
+// ---------------------------------------------------------------------------
 // Working day lifecycle
 // ---------------------------------------------------------------------------
 export function setCity(g, city) {
   g.city = city;
+  if (city.kind !== 'autobahn') g.homeCity = city.id;
   if (g.scene && g.scene.setCity) g.scene.setCity(city);
   return city;
 }
@@ -316,9 +505,12 @@ export function startDay(g, { city = null } = {}) {
   if (city) setCity(g, city);
   g.rng = g.rngOverride || mulberry32(((Date.now() & 0xffffffff) ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
   const upgrades = (g.save && g.save.upgrades) || {};
-  g.params = carParams(upgrades);
+  g.params = roadParams(g);
   g.nitroCap = nitroCapacity(upgrades) * NITRO_SECONDS;
   g.car = spawnCar(g.city, g.nitroCap);
+  g.travel = null;
+  g.exitPoint = null;
+  g.portalWarnCd = 0;
   g.day = createDay({ city: g.city.id });
   g.fuel = g.save && Number.isFinite(g.save.fuel) ? g.save.fuel : FUEL_TANK;
   g.offer = null;
@@ -394,7 +586,7 @@ export function endDay(g) {
   const save = {
     ...g.save,
     fuel: Math.round(g.fuel * 100) / 100,
-    city: g.city.id,
+    city: g.homeCity || g.city.id,
     career: addDayToCareer(g.save.career, summary),
     best: Math.max(g.save.best || 0, Math.round(summary.total)),
   };
@@ -461,7 +653,9 @@ export function vibrate(g, ms) {
 export function stepPlaying(g, dt) {
   if (!(dt > 0)) return false;
   if (g.day.ended) return true;
+  if (g.travel) return false; // the next map is loading (GameTaxi calls arriveCity when it is ready)
   g.clock += dt;
+  if (g.portalWarnCd > 0) g.portalWarnCd -= dt;
   pruneToasts(g);
   if (g.collisionCd > 0) g.collisionCd = Math.max(0, g.collisionCd - dt);
   if (g.tooFastCd > 0) g.tooFastCd = Math.max(0, g.tooFastCd - dt);
@@ -490,6 +684,7 @@ export function stepPlaying(g, dt) {
   const speed = Math.hypot(car.vx, car.vz);
   const kmh = speed * 3.6;
   tickDay(g.day, dt, moved, speed);
+  if (city.kind === 'autobahn') g.day.autobahnMeters += moved;
 
   // fuel
   if (g.fuel > 0) {
@@ -576,7 +771,19 @@ export function stepPlaying(g, dt) {
     }
   } else g.tooFastFor = 0;
 
-  if (g.day.trip) {
+  // driving off the map: a motorway portal in town, or the end of the motorway
+  const travel = detectTravel(g);
+  if (travel) {
+    g.travel = travel;
+    g.keys.clear();
+    resetInput(g);
+    if (g.scene) g.scene.setArrow(null);
+    return false;
+  }
+
+  if (g.day.trip && g.day.trip.intercity && g.day.trip.stage !== 'final') {
+    // a long-distance passenger rides on until their city: nothing to do at the kerb here
+  } else if (g.day.trip) {
     const trip = g.day.trip;
     const d = Math.hypot(car.x - trip.dest.x, car.z - trip.dest.z);
     if (d <= PICKUP_RADIUS) {
@@ -614,7 +821,9 @@ export function stepPlaying(g, dt) {
           destName: offer.destName, label: offer.label, passengerIndex: offer.passengerIndex,
           pathPts: offer.pathPts, pathMeters: offer.pathMeters, estimate: offer.estimate, par: offer.par,
           category: offer.category, nameKey: offer.nameKey,
+          fixed: offer.fixed ?? null, intercity: offer.intercity || null, stage: offer.intercity ? 'out' : null,
         });
+        g.exitPoint = offer.intercity ? offer.dest : null;
         g.offer = null;
         g.hold = 0;
         g.holdActive = false;
@@ -645,7 +854,22 @@ export function stepPlaying(g, dt) {
 // ---------------------------------------------------------------------------
 function labelText(t, label) {
   if (!label) return '';
-  return label.key ? t(label.key) : label.text;
+  const text = label.key ? t(label.key) : label.text;
+  return label.cityKey ? `${text} · ${t(label.cityKey)}` : text;
+}
+
+// Motorway panel: road name, the city ahead and its real distance.
+function autobahnHud(g) {
+  const city = g.city;
+  if (city.kind !== 'autobahn') return null;
+  const trip = g.day.trip;
+  let towards = trip && trip.intercity ? endFor(city.link, trip.intercity.to) : null;
+  if (!towards) {
+    const E = city.ends.b;
+    towards = g.car.vx * E.ox + g.car.vz * E.oz >= 0 ? 'b' : 'a';
+  }
+  const to = towards === 'a' ? city.link.a : city.link.b;
+  return { road: city.name, to, km: kmLeft(city, g.car, towards) };
 }
 
 export function makeHud(g, t, lang = 'ar') {
@@ -660,6 +884,8 @@ export function makeHud(g, t, lang = 'ar') {
       name: t(tr.nameKey || `taxi.passengers.names.${tr.passengerIndex}`),
       dest: labelText(t, tr.label),
       meter: tr.meter,
+      fixed: tr.fixed != null,
+      intercity: tr.intercity ? tr.intercity.to : null,
       mood: tripMood(tr),
       dist,
     };
@@ -668,6 +894,8 @@ export function makeHud(g, t, lang = 'ar') {
       name: t(o.nameKey),
       dest: labelText(t, o.label),
       fare: o.estimate,
+      fixed: o.fixed != null,
+      intercity: o.intercity ? o.intercity.to : null,
       holding: g.holdActive ? g.hold : 0,
       holdTime: PICKUP_HOLD,
       patience: Math.max(0, Math.min(1, 1 - (o.waited || 0) / WAIT_PATIENCE)),
@@ -682,6 +910,9 @@ export function makeHud(g, t, lang = 'ar') {
     wallet: g.save ? g.save.coins : 0,
     speedKmh: Math.abs(g.car.speed) * 3.6,
     limit: g.limit,
+    unlimited: g.limit != null && g.limit >= NO_LIMIT,
+    autobahn: autobahnHud(g),
+    traveling: !!g.travel,
     fuel: g.fuel,
     fuelCap: FUEL_TANK,
     refueling: g.refueling,
@@ -691,7 +922,10 @@ export function makeHud(g, t, lang = 'ar') {
     nitroCap: g.nitroCap,
     offer,
     trip,
-    toasts: g.toasts.map((x) => ({ id: x.id, text: t(x.key, fmtVars(x.vars, lang)), kind: x.kind })),
+    toasts: g.toasts.map((x) => {
+      const vars = x.vars && x.vars.cityKey ? { ...x.vars, city: t(x.vars.cityKey) } : x.vars;
+      return { id: x.id, text: t(x.key, fmtVars(vars, lang)), kind: x.kind };
+    }),
   };
 }
 

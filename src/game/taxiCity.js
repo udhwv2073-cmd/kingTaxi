@@ -250,7 +250,7 @@ export function nextTurnInfo(carPos, points) {
     if (d2 < best.d2 - 1e-9) best = { d2, seg: i, t };
   }
   if (best.seg === n - 2 && best.t >= 0.999) {
-    return { target: { x: points[n - 1].x, z: points[n - 1].z }, dist: 0, index: n - 1 };
+    return { target: { x: points[n - 1].x, z: points[n - 1].z }, dist: 0, index: n - 1, seg: n - 1 };
   }
   let turn = n - 1;
   // A turn is a vertex where the route bends by more than ~30° (real streets curve gently between junctions).
@@ -269,7 +269,39 @@ export function nextTurnInfo(carPos, points) {
     cx = points[i + 1].x;
     cz = points[i + 1].z;
   }
-  return { target: { x: target.x, z: target.z }, dist, index: turn };
+  return { target: { x: target.x, z: target.z }, dist, index: turn, seg: best.seg };
+}
+
+// Polyline from the car along the route, keeping every bend (curves of a motorway included) and dropping
+// only waypoints that lie exactly on a straight line.
+function routeAhead(carPos, points, fromIdx) {
+  const out = [{ x: carPos.x, z: carPos.z }];
+  for (let j = fromIdx; j < points.length; j++) {
+    const p = points[j];
+    const prev = out[out.length - 1];
+    const next = points[j + 1];
+    if (next && j < points.length - 1) {
+      const ax = p.x - prev.x, az = p.z - prev.z, bx = next.x - p.x, bz = next.z - p.z;
+      const la = Math.hypot(ax, az), lb = Math.hypot(bx, bz);
+      if (la < 1e-9) continue;
+      if (lb > 1e-9 && Math.abs(ax * bz - az * bx) / (la * lb) < 1e-6 && ax * bx + az * bz > 0) continue; // collinear
+    }
+    out.push({ x: p.x, z: p.z });
+  }
+  return out;
+}
+
+// Point `dist` metres along a polyline (or its end).
+function pointAlong(line, dist) {
+  let left = dist;
+  for (let k = 1; k < line.length; k++) {
+    const a = line[k - 1], b = line[k];
+    const l = Math.hypot(b.x - a.x, b.z - a.z);
+    if (l >= left && l > 0) return { x: a.x + ((b.x - a.x) * left) / l, z: a.z + ((b.z - a.z) * left) / l };
+    left -= l;
+  }
+  const e = line[line.length - 1];
+  return { x: e.x, z: e.z };
 }
 
 // Full navigation state for the 3D arrow, HUD distance and minimap route.
@@ -279,10 +311,13 @@ export function navigationInfo(carPos, points) {
   if (!info) return null;
   const rest = points.slice(info.index);
   const total = info.dist + (rest.length > 1 ? polylineLength(rest) : 0);
+  const remaining = routeAhead(carPos, points, info.seg != null ? info.seg + 1 : info.index);
   return {
     ...info,
     total,
-    remaining: [{ x: carPos.x, z: carPos.z }, ...rest],
+    remaining,
+    // where the 3D arrow points: the next turn, or 50 m down the road while that turn is still far away
+    ahead: info.dist > 120 ? pointAlong(remaining, 50) : { x: info.target.x, z: info.target.z },
   };
 }
 

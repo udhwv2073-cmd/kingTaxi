@@ -13,7 +13,7 @@ import { loadTaxiModels, MODEL_NAMES } from '../game/taxiModels.js';
 import { createTaxiScene } from '../game/taxi3d.js';
 import { createTaxiAudio } from '../game/taxiAudio.js';
 import {
-  createGame, startDay, endDay, requestTow, setCity, stepPlaying, makeHud, makeMapState, resetInput,
+  createGame, startDay, endDay, requestTow, setCity, stepPlaying, makeHud, makeMapState, resetInput, arriveCity,
 } from '../game/taxiSession.js';
 import { isRtl, makeT } from '../i18n/dict.js';
 import { loadSave, persistSave } from '../lib/save.js';
@@ -248,7 +248,8 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     }
     resetPad(pad);
     startDay(g);
-    if (scene) scene.initTraffic(trafficCount(s.quality, coarse), { x: g.car.x, z: g.car.z });
+    g.trafficCount = trafficCount(s.quality, coarse);
+    if (scene) scene.initTraffic(g.trafficCount, { x: g.car.x, z: g.car.z });
     mapRef.current = makeMapState(g);
     setMapVisible(true);
     setHud(makeHud(g, tRef.current, langRef.current));
@@ -454,6 +455,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     let last = 0;
     let lastHud = 0;
     let frameErrors = 0;
+    let travelBusy = false;
     const g = getGame();
     let scene = null;
     let audio = null;
@@ -497,6 +499,25 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
           try {
             if (screenRef.current === 'playing') {
               stepPlaying(g, rawDt);
+              // driving off the map: load the motorway / the next city, then continue the day there
+              if (g.travel && !travelBusy) {
+                travelBusy = true;
+                const req = g.travel;
+                loadCity(req.to, { base: import.meta.env.BASE_URL || '/' })
+                  .then((next) => {
+                    if (cancelled || g.travel !== req) return;
+                    arriveCity(g, next);
+                    scene.initTraffic(g.trafficCount || 0, { x: g.car.x, z: g.car.z });
+                    mapRef.current = makeMapState(g);
+                  })
+                  .catch((err) => {
+                    console.error('[king-taxi] travel failed', err);
+                    g.travel = null; // stay where we are
+                    g.car.vx = -g.car.vx;
+                    g.car.vz = -g.car.vz;
+                  })
+                  .finally(() => { travelBusy = false; });
+              }
               audio.setEngine({
                 speed: g.car.speed, throttle: g.input.gas,
                 boost: !!g.input.nitro && g.car.nitroLeft > 0, active: true,
