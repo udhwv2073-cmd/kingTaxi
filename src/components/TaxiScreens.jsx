@@ -1,15 +1,21 @@
-// src/components/TaxiScreens.jsx — loading/error overlays, menu, garage, settings, leaderboard,
-// pause and shift-over screens for King Taxi. Every visible string comes from the ar/en/de dictionary.
-import { useEffect, useMemo, useRef, useState } from 'react';
+// src/components/TaxiScreens.jsx — loading/error overlays, menu, city choice, garage, settings,
+// pause and end-of-day screens for King Taxi. Every visible string comes from the ar/en/de dictionary.
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { formatDate, formatDec, formatNum, LANGS, LANG_NAMES } from '../i18n/dict.js';
+import { formatDec, formatNum, LANGS, LANG_NAMES } from '../i18n/dict.js';
 import {
   PAINTS, PAINT_PRICE, UPGRADES, UPGRADE_KEYS, levelForSave, upgradeCost,
 } from '../game/taxiLogic.js';
+import { CITY_LIST } from '../game/cityCatalog.js';
 import {
   IconArrowLeft, IconCheck, IconCoin, IconEngine, IconFlagCheckered, IconGarage, IconGlobe, IconHandling,
-  IconLock, IconNitro, IconPause, IconPlay, IconSettings, IconShare, IconStar, IconTrophy,
+  IconLock, IconMap, IconNitro, IconPause, IconPlay, IconSettings, IconShare, IconStar,
 } from './TaxiIcons.jsx';
+
+// Euro amounts always show cents.
+export function euro(v, lang) {
+  return formatDec(Math.round((+v || 0) * 100) / 100, lang, 2);
+}
 
 function dirOf(lang) {
   return lang === 'ar' ? 'rtl' : 'ltr';
@@ -60,7 +66,7 @@ export function LoadingScreen({ t, lang = 'ar', progress, error, onRetry }) {
 }
 
 export function MenuScreen({
-  t, lang, save, onStart, onDaily, onGarage, onBoard, onSettings, onLang, dailyNote,
+  t, lang, save, onStart, onGarage, onSettings, onLang,
 }) {
   const dir = dirOf(lang);
   const level = levelForSave(save);
@@ -80,7 +86,7 @@ export function MenuScreen({
           <h1 className="menu-title">{t('taxi.menu.showcase')}</h1>
           <p className="menu-tag">{t('game.taxi.tag')}</p>
           <p className="menu-hint">{t('taxi.menu.hint', {
-            best: formatNum(save.best, lang), level: formatNum(level, lang), coins: formatNum(save.coins, lang),
+            best: formatNum(save.best, lang), level: formatNum(level, lang), coins: euro(save.coins, lang),
           })}</p>
         </div>
 
@@ -88,23 +94,64 @@ export function MenuScreen({
           <button type="button" className="btn btn-primary btn-xl" data-menu="start" onClick={onStart}>
             <IconPlay size={24} /> <span>{t('taxi.menu.start')}</span>
           </button>
-          <button type="button" className="btn btn-gold" data-menu="daily" onClick={onDaily}>
-            <IconStar size={20} /> <span>{t('taxi.menu.daily')}</span>
-          </button>
           <button type="button" className="btn btn-dark" data-menu="garage" onClick={onGarage}>
             <IconGarage size={20} /> <span>{t('taxi.menu.garage')}</span>
-          </button>
-          <button type="button" className="btn btn-dark" data-menu="leaderboard" onClick={onBoard}>
-            <IconTrophy size={20} /> <span>{t('taxi.menu.leaderboard')}</span>
           </button>
           <button type="button" className="btn btn-dark" data-menu="settings" onClick={onSettings}>
             <IconSettings size={20} /> <span>{t('taxi.menu.settings')}</span>
           </button>
         </div>
 
-        {dailyNote ? <p className="menu-daily-note">{dailyNote}</p> : null}
+        <p className="menu-daily-note">{t('taxi.sim.attribution')}</p>
       </div>
       <div className="menu-credit" dir={dir}>{t('game.taxi.hint')}</div>
+    </div>
+  );
+}
+
+export function CityScreen({
+  t, lang, current, loading, error, onPick, onBack,
+}) {
+  const dir = dirOf(lang);
+  return (
+    <div className="screen screen-sheet" dir="ltr">
+      <div className="sheet sheet-mid" dir={dir}>
+        <header className="sheet-head">
+          <div>
+            <span className="sheet-kicker">{t('taxi.sim.chooseCitySub')}</span>
+            <h2><IconMap size={24} /> {t('taxi.sim.chooseCity')}</h2>
+          </div>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
+            <IconArrowLeft size={18} className="icon-flip-rtl" /> {t('common.back')}
+          </button>
+        </header>
+        <div className="sheet-scroll">
+          <div className="city-grid">
+            {CITY_LIST.map((c) => {
+              const ready = c.status === 'ready';
+              const busy = loading === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`city-card ${current === c.id ? 'is-active' : ''} ${ready ? '' : 'is-locked'}`}
+                  data-city={c.id}
+                  disabled={!ready || !!loading}
+                  onClick={() => onPick(c.id)}
+                >
+                  <strong>{t(`taxi.cities.${c.id}.name`)}</strong>
+                  <span>{t(`taxi.cities.${c.id}.sub`)}</span>
+                  <span className="city-state">
+                    {busy ? t('taxi.sim.loadingCity') : ready ? <><IconPlay size={14} /> {t('taxi.sim.drive')}</> : <><IconLock size={14} /> {t('taxi.sim.soon')}</>}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {error ? <p className="loading-error" role="alert">{t('taxi.sim.cityFailed')}</p> : null}
+          <p className="sheet-tip">{t('taxi.sim.attribution')}</p>
+        </div>
+      </div>
     </div>
   );
 }
@@ -151,7 +198,7 @@ export function GarageScreen({
             <h2><IconGarage size={24} /> {t('taxi.garage.title')}</h2>
           </div>
           <div className="sheet-head-right">
-            <span className="coin-chip"><IconCoin size={18} /> {t('taxi.garage.coins', { coins: formatNum(save.coins, lang) })}</span>
+            <span className="coin-chip"><IconCoin size={18} /> {euro(save.coins, lang)} €</span>
             <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
               <IconArrowLeft size={18} className="icon-flip-rtl" /> {t('taxi.garage.back')}
             </button>
@@ -159,6 +206,12 @@ export function GarageScreen({
         </header>
 
         <div className="sheet-scroll">
+          <h3 className="sheet-section-title">{t('taxi.sim.career')}</h3>
+          <p className="career-row" data-career>
+            {formatNum(save.career.trips, lang)} {t('taxi.sim.careerTrips')} | {formatDec(save.career.km, lang, 1)} {t('taxi.sim.careerKm')}
+            {' | '}{euro(save.career.earned, lang)} € {t('taxi.sim.careerEarned')}
+            {save.career.ratingCount ? <> | {formatDec(save.career.ratingSum / save.career.ratingCount, lang, 1)} ★</> : null}
+          </p>
           <h3 className="sheet-section-title">{t('taxi.garage.upgrades')}</h3>
           <div className="upgrade-grid">
             {UPGRADE_KEYS.map((kind) => {
@@ -184,11 +237,12 @@ export function GarageScreen({
                   <p className="upgrade-fx">{t(`taxi.garage.${kind}Fx`)}</p>
                   <button
                     type="button"
-                    className={`btn btn-sm ${maxed ? 'btn-done' : afford ? 'btn-gold' : 'btn-dark'}`}
-                    disabled={maxed}
+                    className={`btn btn-sm ${maxed ? 'btn-done' : afford ? 'btn-gold' : 'btn-dark is-unaffordable'}`}
+                    disabled={maxed || !afford}
+                    aria-disabled={maxed || !afford}
                     onClick={() => handleUpgrade(kind)}
                   >
-                    {maxed ? t('taxi.garage.max') : t('taxi.garage.upgradeCost', { cost: formatNum(cost, lang) })}
+                    {maxed ? t('taxi.garage.max') : `${formatNum(cost, lang)} €`}
                   </button>
                 </article>
               );
@@ -212,7 +266,7 @@ export function GarageScreen({
                   <span className="paint-name">{t(`taxi.garage.paint_${p.key}`)}</span>
                   <span className={`paint-state ${owned ? 'is-owned' : ''}`}>
                     {active ? <IconCheck size={14} /> : owned ? null : <IconLock size={14} />}
-                    {active ? t('taxi.garage.owned') : owned ? t('taxi.garage.select') : t('taxi.garage.buy', { cost: formatNum(PAINT_PRICE, lang) })}
+                    {active ? t('taxi.garage.owned') : owned ? t('taxi.garage.select') : `${formatNum(PAINT_PRICE, lang)} €`}
                   </span>
                 </button>
               );
@@ -400,70 +454,6 @@ export function SettingsScreen({
   );
 }
 
-export function LeaderboardScreen({ t, lang, board, todayKey, onBack }) {
-  const dir = dirOf(lang);
-  const [tab, setTab] = useState('all');
-  const list = useMemo(() => {
-    const filtered = tab === 'today' ? board.filter((e) => e.daily && e.day === todayKey) : board;
-    return filtered.slice(0, 20);
-  }, [board, tab, todayKey]);
-  const bestAll = board.reduce((m, e) => Math.max(m, e.total), 0);
-  const bestDaily = board.filter((e) => e.daily && e.day === todayKey).reduce((m, e) => Math.max(m, e.total), 0);
-
-  return (
-    <div className="screen screen-sheet" dir="ltr">
-      <div className="sheet sheet-mid" dir={dir}>
-        <header className="sheet-head">
-          <div>
-            <span className="sheet-kicker">{t('taxi.menu.showcase')}</span>
-            <h2><IconTrophy size={24} /> {t('taxi.board.title')}</h2>
-          </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
-            <IconArrowLeft size={18} className="icon-flip-rtl" /> {t('taxi.board.back')}
-          </button>
-        </header>
-
-        <div className="board-bests">
-          <div className="best-card">
-            <span>{t('taxi.board.best')}</span>
-            <strong>{formatNum(bestAll, lang)}</strong>
-          </div>
-          <div className="best-card is-gold">
-            <span>{t('taxi.board.dailyBest')}</span>
-            <strong>{formatNum(bestDaily, lang)}</strong>
-          </div>
-        </div>
-
-        <div className="board-tabs" role="tablist">
-          <button type="button" role="tab" aria-selected={tab === 'today'} className={`seg-btn ${tab === 'today' ? 'is-active' : ''}`} onClick={() => setTab('today')}>
-            {t('taxi.board.today')}
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'all'} className={`seg-btn ${tab === 'all' ? 'is-active' : ''}`} onClick={() => setTab('all')}>
-            {t('taxi.board.allTime')}
-          </button>
-        </div>
-
-        <div className="sheet-scroll board-scroll">
-          {list.length === 0 ? (
-            <p className="board-empty">{t('taxi.board.empty')}</p>
-          ) : (
-            <ol className="board-list">
-              {list.map((e, i) => (
-                <li key={e.id || `${e.ts}-${i}`} className={`board-row ${i === 0 ? 'is-first' : ''}`} data-board-row>
-                  <span className="board-rank">{formatNum(i + 1, lang)}</span>
-                  <span className="board-who">{t('taxi.board.you')}</span>
-                  <span className="board-day">{formatDate(e.ts || e.day, lang)}</span>
-                  <strong className="board-score">{formatNum(e.total, lang)}</strong>
-                </li>
-              ))}
-            </ol>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function PauseScreen({ t, lang, onResume, onRestart, onGarage, onSettings, onMenu }) {
   const dir = dirOf(lang);
   return (
@@ -485,8 +475,8 @@ export function PauseScreen({ t, lang, onResume, onRestart, onGarage, onSettings
   );
 }
 
-export function ShiftOverScreen({
-  t, lang, summary, result, date, onNewShift, onGarage, onMenu,
+export function DaySummaryScreen({
+  t, lang, summary, wallet, onAgain, onCities, onGarage, onMenu,
 }) {
   const dir = dirOf(lang);
   const [copied, setCopied] = useState(false);
@@ -494,51 +484,43 @@ export function ShiftOverScreen({
   useEffect(() => () => clearTimeout(timer.current), []);
 
   const share = async () => {
-    const text = t('taxi.shiftOver.shareText', { total: formatNum(summary.total, lang) });
+    const text = t('taxi.shiftOver.shareText', { total: euro(summary.total, lang) });
     try {
-      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-        await navigator.share({ text });
-      } else if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      }
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') await navigator.share({ text });
+      else if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
       setCopied(true);
-    } catch {
-      try {
-        if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(text);
-          setCopied(true);
-        }
-      } catch { setCopied(false); }
-    }
+    } catch { setCopied(false); }
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 2400);
   };
 
-  const record = summary.daily ? result && result.dailyRecord : result && result.isRecord;
+  const minus = (v) => `${v > 0 ? '−' : ''}${euro(v, lang)} €`;
   const rows = [
-    [t('taxi.shiftOver.deliveries'), formatNum(summary.deliveries, lang)],
-    [t('taxi.shiftOver.fares'), formatNum(summary.fares, lang)],
-    [t('taxi.shiftOver.tips'), formatNum(summary.tips, lang)],
-    [t('taxi.shiftOver.maxCombo'), t('taxi.shiftOver.comboValue', { n: formatDec(summary.maxCombo, lang, 1) })],
-    [t('taxi.shiftOver.damages'), formatNum(summary.damages, lang)],
+    [t('taxi.sim.summary.deliveries'), formatNum(summary.deliveries, lang)],
+    [t('taxi.sim.summary.fares'), `${euro(summary.fares, lang)} €`],
+    [t('taxi.sim.summary.tips'), `${euro(summary.tips, lang)} €`],
+    [t('taxi.sim.summary.fines'), minus(summary.fines + (summary.towCost || 0))],
+    [t('taxi.sim.summary.fuel'), minus(summary.fuelCost)],
+    [t('taxi.sim.summary.km'), t('taxi.sim.summary.kmValue', { n: formatDec(summary.km, lang, 1) })],
+    [t('taxi.sim.summary.rating'), summary.deliveries ? t('taxi.sim.summary.ratingValue', { n: formatDec(summary.rating, lang, 1) }) : '—'],
   ];
 
   return (
     <div className="screen screen-modal screen-results" dir="ltr">
-      <div className="modal-card results-card" dir={dir} role="dialog" aria-modal="true" aria-label={t('taxi.shiftOver.title')}>
+      <div className="modal-card results-card" dir={dir} role="dialog" aria-modal="true" aria-label={t('taxi.sim.summary.title')}>
         <div className="results-head">
           <div className="modal-icon is-gold"><IconFlagCheckered size={30} /></div>
           <div>
-            <h2>{t('taxi.shiftOver.title')}</h2>
-            {summary.daily ? <p className="results-daily">{t('taxi.shiftOver.daily', { date: formatDate(date, lang) })}</p> : null}
+            <h2>{t('taxi.sim.summary.title')}</h2>
+            <p className="results-daily">{t(`taxi.cities.${summary.city}.name`)}</p>
           </div>
-          {record ? <span className="record-badge"><IconStar size={16} /> {t('taxi.shiftOver.newRecord')}</span> : null}
+          {summary.rating >= 4.5 && summary.deliveries >= 3 ? <span className="record-badge"><IconStar size={16} /> {summary.rating} ★</span> : null}
         </div>
 
         <div className="results-total">
-          <span>{t('taxi.shiftOver.total')}</span>
-          <strong data-result="total">{formatNum(summary.total, lang)}</strong>
-          <span className="results-coins"><IconCoin size={18} /> {t('taxi.shiftOver.coins', { n: formatNum(summary.coins, lang) })}</span>
+          <span>{t('taxi.sim.summary.total')}</span>
+          <strong data-result="total">{euro(summary.total, lang)} €</strong>
+          <span className="results-coins"><IconCoin size={18} /> {t('taxi.sim.summary.wallet', { n: euro(wallet, lang) })}</span>
         </div>
 
         <dl className="results-rows">
@@ -550,20 +532,14 @@ export function ShiftOverScreen({
           ))}
         </dl>
 
-        <div className="results-meta">
-          {result ? (
-            <>
-              <span>{t('taxi.shiftOver.best', { best: formatNum(summary.daily ? result.dailyBest : result.best, lang) })}</span>
-              <span>{t('taxi.shiftOver.rank', { rank: formatNum(summary.daily ? result.dailyRank : result.rank, lang) })}</span>
-            </>
-          ) : null}
-        </div>
-
         <div className="results-actions">
-          <button type="button" className="btn btn-primary" data-results="again" onClick={onNewShift}>
-            <IconPlay size={20} /> {t('taxi.shiftOver.newShift')}
+          <button type="button" className="btn btn-primary" data-results="again" onClick={onAgain}>
+            <IconPlay size={20} /> {t('taxi.sim.summary.again')}
           </button>
-          <button type="button" className="btn btn-gold" onClick={onGarage}>
+          <button type="button" className="btn btn-gold" onClick={onCities}>
+            <IconMap size={18} /> {t('taxi.sim.summary.changeCity')}
+          </button>
+          <button type="button" className="btn btn-dark" onClick={onGarage}>
             <IconGarage size={18} /> {t('taxi.shiftOver.garage')}
           </button>
           <button type="button" className="btn btn-dark" onClick={share}>

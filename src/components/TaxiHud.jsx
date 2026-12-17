@@ -1,11 +1,15 @@
-// src/components/TaxiHud.jsx — in-shift HUD: minimap, clock + cash, passenger card, speed/nitro, toasts.
-// Layout is physical (LTR): map top-left, clock top-centre, passenger top-right, speed bottom-right.
+// src/components/TaxiHud.jsx — driving HUD: minimap, today's earnings + wallet, passenger card with the
+// taximeter, speed with the speed-limit sign, fuel gauge, nitro and toasts.
+// Layout is physical (LTR): map top-left, money top-centre, passenger top-right, speed bottom-right.
 import { useEffect, useRef } from 'react';
-import { formatDec, formatNum, formatTime } from '../i18n/dict.js';
+import { formatDec, formatNum } from '../i18n/dict.js';
 import { drawMinimap } from '../game/taxiMinimap.js';
+import { TOW_FEE } from '../game/taxiLogic.js';
 import {
-  IconCamera, IconCoin, IconFlag, IconHorn, IconKeyboard, IconMap, IconNitro, IconPassenger, IconPause, IconTime,
+  IconCamera, IconCoin, IconFlag, IconGas, IconHorn, IconKeyboard, IconMap, IconNitro, IconPassenger, IconPause,
 } from './TaxiIcons.jsx';
+
+const euro = (v, lang) => formatDec(Math.round((+v || 0) * 100) / 100, lang, 2);
 
 function Minimap({ mapRef, size, hidden, label }) {
   const canvasRef = useRef(null);
@@ -45,7 +49,7 @@ function PassengerCard({ snap, t, lang, rtl }) {
   if (!trip && !offer) return null;
   const dir = rtl ? 'rtl' : 'ltr';
   if (trip) {
-    const pat = Math.max(0, Math.min(1, trip.patience));
+    const pat = Math.max(0, Math.min(1, trip.mood));
     const patClass = pat > 0.5 ? 'is-good' : pat > 0.22 ? 'is-mid' : 'is-bad';
     return (
       <section className="hud-card hud-passenger" dir={dir} aria-live="polite">
@@ -55,17 +59,14 @@ function PassengerCard({ snap, t, lang, rtl }) {
             <span className="hud-card-kicker">{t('taxi.hud.passenger')}</span>
             <strong className="hud-card-name">{trip.name}</strong>
           </div>
-          {trip.combo > 1.05 ? (
-            <span className="hud-combo">{t('taxi.hud.combo', { n: formatDec(trip.combo, lang, 1) })}</span>
-          ) : null}
         </header>
         <div className="hud-card-row">
           <span className="hud-card-label"><IconFlag size={16} /> {t('taxi.hud.destination')}</span>
           <span className="hud-card-value">{trip.dest}</span>
         </div>
         <div className="hud-card-row">
-          <span className="hud-card-label">{t('taxi.hud.expectedFare')}</span>
-          <span className="hud-card-fare"><IconCoin size={16} /> {formatNum(trip.paid, lang)}</span>
+          <span className="hud-card-label">{t('taxi.sim.meter')}</span>
+          <span className="hud-card-fare hud-meter" data-hud="meter"><IconCoin size={16} /> {euro(trip.meter, lang)} €</span>
         </div>
         {trip.dist != null ? (
           <div className="hud-nav-pill">
@@ -75,7 +76,7 @@ function PassengerCard({ snap, t, lang, rtl }) {
         ) : null}
         <div className="hud-patience">
           <div className="hud-patience-head">
-            <span>{t('taxi.hud.patience')}</span>
+            <span>{t('taxi.sim.mood')}</span>
             <div className="hud-bar"><span className={`hud-bar-fill ${patClass}`} style={{ width: `${pat * 100}%` }} /></div>
           </div>
         </div>
@@ -100,7 +101,7 @@ function PassengerCard({ snap, t, lang, rtl }) {
       </div>
       <div className="hud-card-row">
         <span className="hud-card-label">{t('taxi.hud.expectedFare')}</span>
-        <span className="hud-card-fare"><IconCoin size={16} /> {formatNum(offer.fare, lang)}</span>
+        <span className="hud-card-fare"><IconCoin size={16} /> ~{euro(offer.fare, lang)} €</span>
       </div>
       {holding ? (
         <div className="hud-hold">
@@ -136,10 +137,11 @@ function PassengerCard({ snap, t, lang, rtl }) {
 
 export default function TaxiHud({
   snap, mapRef, mapSize, touch, portrait, rtl, t, lang,
-  controlsVisible, mapVisible, onPause, onCamera, onHorn, onToggleMap,
+  controlsVisible, mapVisible, onPause, onCamera, onHorn, onToggleMap, onTow,
 }) {
-  const timeLeft = snap.timeLeft;
-  const low = timeLeft <= 10;
+  const fuelPct = snap.fuelCap > 0 ? Math.max(0, Math.min(1, snap.fuel / snap.fuelCap)) : 0;
+  const fuelClass = fuelPct > 0.35 ? 'is-good' : fuelPct > 0.15 ? 'is-mid' : 'is-bad';
+  const over = snap.limit && snap.speedKmh > snap.limit + 3;
   const nitroPct = snap.nitroCap > 0 ? Math.max(0, Math.min(1, snap.nitroLeft / snap.nitroCap)) : 0;
   const nitroReady = snap.nitroLeft >= 1;
   const speedNum = formatNum(Math.abs(Math.round(snap.speedKmh || 0)), lang);
@@ -171,22 +173,25 @@ export default function TaxiHud({
       </div>
 
       <div className="hud-top" dir={textDir}>
-        <div className={`hud-pill hud-clock ${low ? 'is-low' : ''}`} data-hud="clock">
-          <IconTime size={22} />
-          <span className="hud-pill-label">{t('taxi.hud.time')}</span>
-          <strong className="hud-pill-value">{formatTime(timeLeft, lang)}</strong>
-        </div>
-        <div className="hud-pill hud-money" data-hud="money">
+        <div className={`hud-pill hud-clock ${snap.money < 0 ? 'is-low' : ''}`} data-hud="today">
           <IconCoin size={22} />
-          <span className="hud-pill-label">{t('taxi.hud.money')}</span>
-          <strong className="hud-pill-value">{formatNum(snap.money, lang)}</strong>
+          <span className="hud-pill-label">{t('taxi.sim.today')}</span>
+          <strong className="hud-pill-value">{euro(snap.money, lang)} €</strong>
         </div>
-        {snap.daily ? <span className="hud-daily-badge">{t('taxi.daily.badge')}</span> : null}
+        <div className="hud-pill hud-money" data-hud="wallet">
+          <span className="hud-pill-label">{t('taxi.sim.wallet')}</span>
+          <strong className="hud-pill-value">{euro(snap.wallet, lang)} €</strong>
+        </div>
       </div>
 
       <PassengerCard snap={snap} t={t} lang={lang} rtl={rtl} />
 
       <div className="hud-speed" data-hud="speed">
+        {snap.limit ? (
+          <div className={`hud-limit ${over ? 'is-over' : ''}`} data-hud="limit" title={t('taxi.sim.limit')}>
+            {formatNum(snap.limit, lang)}
+          </div>
+        ) : null}
         <div className="hud-speed-main">
           <span className="hud-speed-num">{speedNum}</span>
           <span className="hud-speed-unit">{speedUnit}</span>
@@ -196,6 +201,16 @@ export default function TaxiHud({
           <span className="hud-nitro-label">{t('taxi.hud.nitro')}</span>
           <div className="hud-nitro-track"><span className="hud-nitro-fill" style={{ width: `${nitroPct * 100}%` }} /></div>
         </div>
+        <div className={`hud-nitro hud-fuel ${fuelClass}`} data-hud="fuel">
+          <IconGas size={16} />
+          <span className="hud-nitro-label">{snap.refueling ? t('taxi.sim.refueling') : t('taxi.sim.fuel')}</span>
+          <div className="hud-nitro-track"><span className={`hud-bar-fill ${fuelClass}`} style={{ width: `${fuelPct * 100}%` }} /></div>
+        </div>
+        {snap.outOfFuel && controlsVisible ? (
+          <button type="button" className="btn btn-gold btn-sm hud-tow" data-hud="tow" onClick={onTow}>
+            {t('taxi.sim.tow', { n: formatNum(TOW_FEE, lang) })}
+          </button>
+        ) : null}
       </div>
 
       {snap.toasts && snap.toasts.length ? (

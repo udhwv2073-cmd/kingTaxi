@@ -1,15 +1,5 @@
 // src/game/taxiMinimap.js — canvas minimap renderer. The map rotates so the taxi always points up.
-import { GRID, TILE, CITY_1, parseCity, tileCenter } from './taxiCity.js';
-
-const CELLS = parseCity(CITY_1);
-const TILE_POS = [];
-for (let r = 0; r < GRID; r++) {
-  for (let c = 0; c < GRID; c++) {
-    const p = tileCenter(r, c);
-    TILE_POS.push({ kind: CELLS[r][c].kind, x: p.x, z: p.z });
-  }
-}
-
+// Draws the active city's real streets and building footprints (roadNet.js city object).
 const VIEW_METERS = 88;
 const TAU = Math.PI * 2;
 export const MINIMAP_COLORS = {
@@ -21,6 +11,7 @@ export const MINIMAP_COLORS = {
   route: '#38bdf8',
   dest: '#fb7185',
   taxi: '#f6c21b',
+  fuel: '#ef4444',
   north: '#cbd5e1',
 };
 
@@ -46,26 +37,42 @@ export function drawMinimap(ctx, size, state) {
   ctx.translate(c, c);
   ctx.rotate(theta);
 
-  const w = TILE * s + 0.6;
-  const half = size / 2 + 12;
-  // non-road first, then roads on top
-  for (let pass = 0; pass < 2; pass++) {
-    for (let i = 0; i < TILE_POS.length; i++) {
-      const t = TILE_POS[i];
-      const isRoad = t.kind === 'road';
-      if ((pass === 0) === isRoad) continue;
-      const x = (t.x - car.x) * s;
-      const z = (t.z - car.z) * s;
-      if (Math.abs(x) > half + w || Math.abs(z) > half + w) continue;
-      const px = x - w / 2;
-      const pz = z - w / 2;
-      if (!isRoad) {
-        ctx.fillStyle = MINIMAP_COLORS[t.kind] || MINIMAP_COLORS.building;
-        ctx.fillRect(px + 0.4, pz + 0.4, w - 0.8, w - 0.8);
-      } else {
-        ctx.fillStyle = MINIMAP_COLORS.road;
-        ctx.fillRect(px, pz, w, w);
-      }
+  const city = state.city;
+  if (city) {
+    const reach = VIEW_METERS * 0.75;
+    const box = [car.x - reach, car.z - reach, car.x + reach, car.z + reach];
+    // building footprints
+    ctx.fillStyle = MINIMAP_COLORS.building;
+    for (const b of city.buildingHash.query(box[0], box[1], box[2], box[3], [])) {
+      ctx.fillStyle = b.kind === 'park' ? MINIMAP_COLORS.park : b.kind === 'landmark' ? MINIMAP_COLORS.landmark : MINIMAP_COLORS.building;
+      ctx.beginPath();
+      b.pts.forEach((p, i) => {
+        const x = (p.x - car.x) * s, z = (p.z - car.z) * s;
+        if (i === 0) ctx.moveTo(x, z); else ctx.lineTo(x, z);
+      });
+      ctx.closePath();
+      ctx.fill();
+    }
+    // streets
+    ctx.strokeStyle = MINIMAP_COLORS.road;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const sg of city.edgeHash.query(box[0], box[1], box[2], box[3], [])) {
+      const e = city.edges[sg.e];
+      ctx.lineWidth = Math.max(1.5, e.width * s);
+      ctx.beginPath();
+      ctx.moveTo((sg.ax - car.x) * s, (sg.az - car.z) * s);
+      ctx.lineTo((sg.bx - car.x) * s, (sg.bz - car.z) * s);
+      ctx.stroke();
+    }
+    // fuel stations
+    for (const f of city.fuel || []) {
+      const x = (f.x - car.x) * s, z = (f.z - car.z) * s;
+      if (Math.abs(x) > size || Math.abs(z) > size) continue;
+      ctx.fillStyle = MINIMAP_COLORS.fuel;
+      ctx.beginPath();
+      ctx.arc(x, z, Math.max(3, size * 0.03), 0, TAU);
+      ctx.fill();
     }
   }
 

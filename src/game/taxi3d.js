@@ -3,10 +3,14 @@
 // Pure simulation rules stay in taxiLogic.js / taxiCity.js; this file only renders and animates.
 import * as THREE from 'three';
 import {
-  TILE, LANE_OFFSET, DIRS, DIR_VEC, CITY_1, LANDMARK_MODELS, parseCity, isRoad, inBounds,
-  tileCenter, roadMask, tileForMask, intersections, curbSpots, signalState, axisForDir, ringColor,
+  DIRS, CITY_1, LANDMARK_MODELS, parseCity, isRoad, inBounds,
+  tileCenter, roadMask, tileForMask, intersections, signalState, ringColor,
+  buildBoxes, segmentBoxEntry, cameraClearance,
 } from './taxiCity.js';
 import { updateWheels, WHEEL_RADIUS, DEFAULT_PAINT, mulberry32 } from './taxiLogic.js';
+import { cityCameraClearance } from './roadNet.js';
+import { createTraffic, spawnTraffic, stepTraffic as stepTrafficNet, collidePlayer } from './trafficNet.js';
+import { buildCityMeshes } from './cityMesh.js';
 import {
   instantiateModel, findNode, applyPaint, createTaxiInstance,
   TRAFFIC_MODELS, PASSENGER_MODELS,
@@ -20,23 +24,6 @@ const TRAFFIC_COLORS = ['#f8fafc', '#ef4444', '#3b82f6', '#22c55e', '#f59e0b', '
 const WHEEL_R = { car_sedan: 0.34, car_hatch: 0.32, car_van: 0.36, car_pickup: 0.38, bus: 0.46 };
 const COLLIDER_R = { car_sedan: 1.45, car_hatch: 1.3, car_van: 1.5, car_pickup: 1.6, bus: 2.4 };
 const HALF_PI = Math.PI / 2;
-// Right-hand lane vector for each travel direction (N,E,S,W): right = (-dz, dx).
-const RIGHT = DIR_VEC.map((v) => ({ x: -v.z, z: v.x }));
-const TRAFFIC_ACCEL = 7.5;
-const TRAFFIC_BRAKE = 14;
-const TRAFFIC_STOP_BEFORE_CENTER = 6; // traffic waits 6 m before a red signal
-const TRAFFIC_FAR = 120;
-const TRAFFIC_NEAR_MIN = 45;
-const TRAFFIC_NEAR_MAX = 105;
-
-function smooth01(t) {
-  const k = t < 0 ? 0 : t > 1 ? 1 : t;
-  return k * k * (3 - 2 * k);
-}
-
-function yawOfDir(dir) {
-  return Math.atan2(DIR_VEC[dir].x, DIR_VEC[dir].z);
-}
 
 export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   const isPhoneUA = typeof navigator !== 'undefined'
@@ -87,16 +74,17 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   const _yAxis = new THREE.Vector3(0, 1, 0);
 
   // ================================================================== CITY
+  // The grid training city keeps its hand-made tile models; real cities are built by cityMesh.js.
   const cells = parseCity();
-  const roadCells = [];
-  for (let r = 0; r < CITY_1.length; r++) {
-    for (let c = 0; c < CITY_1[r].length; c++) if (cells[r][c].kind === 'road') roadCells.push({ r, c });
-  }
-  const spots = curbSpots(cells);
 
   const cityGroup = new THREE.Group();
   cityGroup.name = 'city';
   scene.add(cityGroup);
+  const gridGroup = new THREE.Group();
+  gridGroup.name = 'city:training';
+  cityGroup.add(gridGroup);
+  let osmCity = null; // { city, meshes, group, occluders, lights }
+  let activeCity = null;
 
   const placements = new Map();
   function put(name, x, y, z, ry = 0, s = 1) {
@@ -185,7 +173,30 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   }
 
   const SMALL_PROPS = new Set(['hydrant', 'trash_bin', 'mailbox', 'cone', 'bench']);
-  function addInstanced(name, list) {
+  // Tall, thin props the chase camera can end up behind: hidden while they block the view of the taxi.
+  const OCCLUDER_PROPS = new Set(['street_lamp', 'tree', 'tree_round', 'bus_stop', 'taxi_stand']);
+  const gridOccluders = []; // { minX, maxX, minZ, maxZ, hide(), show(), hidden }
+  let occluders = gridOccluders;
+  const _zero = new THREE.Matrix4().makeScale(0, 0, 0);
+  const _box = new THREE.Box3();
+  const _corner = new THREE.Vector3();
+
+  // Ground-plane AABB of a model's local bounds after a y-rotation, scale and translation.
+  function footprint(localBox, x, z, ry, sc) {
+    const c = Math.cos(ry), sn = Math.sin(ry);
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const lx of [localBox.min.x, localBox.max.x]) {
+      for (const lz of [localBox.min.z, localBox.max.z]) {
+        const wx = x + (lx * c + lz * sn) * sc;
+        const wz = z + (-lx * sn + lz * c) * sc;
+        if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+        if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+      }
+    }
+    return { minX, maxX, minZ, maxZ };
+  }
+
+  function addInstanced(name, list, parent = gridGroup, occList = gridOccluders) {
     const tpl = models[name];
     if (!tpl || !list.length) return;
     tpl.scene.updateMatrixWorld(true);
@@ -193,8 +204,10 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     tpl.scene.traverse((o) => { if (o.isMesh) meshList.push(o); });
     const isRoadTile = name.startsWith('road_') || name === 'block_sidewalk';
     const noShadow = isRoadTile || SMALL_PROPS.has(name);
+    const instances = [];
     for (const mesh of meshList) {
       const inst = new THREE.InstancedMesh(mesh.geometry, mesh.material, list.length);
+      instances.push(inst);
       for (let i = 0; i < list.length; i++) {
         const it = list[i];
         _p.set(it.x, it.y, it.z);
@@ -208,7 +221,20 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
       inst.receiveShadow = !SMALL_PROPS.has(name);
       inst.frustumCulled = false;
       inst.name = `inst:${name}`;
-      cityGroup.add(inst);
+      parent.add(inst);
+    }
+    if (OCCLUDER_PROPS.has(name)) {
+      _box.setFromObject(tpl.scene);
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        const saved = instances.map((inst) => { const m = new THREE.Matrix4(); inst.getMatrixAt(i, m); return m; });
+        occList.push({
+          ...footprint(_box, it.x, it.z, it.ry || 0, it.s || 1),
+          hidden: false,
+          hide() { for (const inst of instances) { inst.setMatrixAt(i, _zero); inst.instanceMatrix.needsUpdate = true; } },
+          show() { instances.forEach((inst, k) => { inst.setMatrixAt(i, saved[k]); inst.instanceMatrix.needsUpdate = true; }); },
+        });
+      }
     }
   }
   for (const [name, list] of placements) addInstanced(name, list);
@@ -221,14 +247,14 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   playFloor.rotation.x = -Math.PI / 2;
   playFloor.position.y = -0.06;
   playFloor.receiveShadow = false;
-  cityGroup.add(playFloor);
+  gridGroup.add(playFloor);
 
   // ================================================================== TRAFFIC LIGHTS
   const junctions = intersections(cells);
-  const signalSet = new Set(junctions.map((j) => `${j.r},${j.c}`));
-  const signalLights = []; // { axis, mats: {red,yellow,green}, last }
+  const gridSignalLights = []; // { axis, offset, mats: {red,yellow,green}, last }
+  let signalLights = gridSignalLights;
 
-  function spawnSignalLight(x, z, ry, axis) {
+  function spawnSignalLight(x, z, ry, axis, offset = 0, parent = gridGroup, list = gridSignalLights, occList = gridOccluders) {
     const root = instantiateModel(models, 'traffic_light');
     const mats = { red: null, yellow: null, green: null };
     root.traverse((o) => {
@@ -248,8 +274,16 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     });
     root.position.set(x, WALK_Y, z);
     root.rotation.y = ry;
-    cityGroup.add(root);
-    signalLights.push({ axis, mats, last: '' });
+    root.userData.ownMaterials = [mats.red, mats.yellow, mats.green].filter(Boolean);
+    parent.add(root);
+    list.push({ axis, offset, mats, last: '' });
+    root.updateMatrixWorld(true);
+    _box.setFromObject(root);
+    occList.push({
+      minX: _box.min.x, maxX: _box.max.x, minZ: _box.min.z, maxZ: _box.max.z, hidden: false,
+      hide() { root.visible = false; },
+      show() { root.visible = true; },
+    });
   }
 
   // 2 lights per junction: one faces northbound traffic (NS), the other faces westbound traffic (EW).
@@ -266,7 +300,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   }
   function updateSignalMeshes(time) {
     for (const l of signalLights) {
-      const st = signalState(time, l.axis);
+      const st = signalState(time + l.offset, l.axis);
       if (st === l.last) continue;
       l.last = st;
       paintLamp(l.mats.red, st === 'red', '#ff3b30');
@@ -414,17 +448,16 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     passengerIndex = -1;
   }
 
-  function spotPos(spot, inset) {
-    const ctr = tileCenter(spot.r, spot.c);
-    const out = DIR_VEC[spot.side];
-    return { x: ctr.x + out.x * inset, z: ctr.z + out.z * inset, yaw: Math.atan2(-out.x, -out.z) };
+  // Where the passenger stands: on the sidewalk behind the kerb spot, facing the road.
+  function spotPos(spot) {
+    return { x: spot.px != null ? spot.px : spot.x, z: spot.pz != null ? spot.pz : spot.z, yaw: spot.yaw || 0 };
   }
 
   function spawnPassenger(index, spot, anim, loop) {
     discardPassenger();
     passengerIndex = index;
     passengerObj = instantiateModel(models, PASSENGER_MODELS[index] || PASSENGER_MODELS[0]);
-    const p = spotPos(spot, 4.25);
+    const p = spotPos(spot);
     passengerObj.position.set(p.x, WALK_Y, p.z);
     passengerObj.rotation.y = p.yaw;
     passengerObj.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });
@@ -447,7 +480,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   function passengerWait(index, spot) {
     if (passengerState === 'wait' && passengerIndex === index && passengerObj) {
       // same passenger: just make sure they stand on the spot
-      const p = spotPos(spot, 4.25);
+      const p = spotPos(spot);
       passengerObj.position.set(p.x, WALK_Y, p.z);
       return;
     }
@@ -491,16 +524,14 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     }
   }
 
-  // ================================================================== TRAFFIC
+  // ================================================================== TRAFFIC (AI in trafficNet.js)
   const trafficGroup = new THREE.Group();
   trafficGroup.name = 'traffic';
   playGroup.add(trafficGroup);
-  const traffic = [];
+  let trafficState = null;
+  let traffic = [];
   let trafficInited = false;
-  let trafficTime = 0;
-  let trafficRng = mulberry32(((Date.now() & 0xffffffff) ^ 0x9e3779b9) >>> 0);
   const trafficPaint = {};
-  let trafficId = 0;
 
   function buildTrafficPaint() {
     for (const name of new Set(TRAFFIC_MODELS)) {
@@ -532,286 +563,99 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     return { root, wheels };
   }
 
-  function trafficPose(t, sOverride) {
-    const ctr = tileCenter(t.r, t.c);
-    const dv = DIR_VEC[t.dir];
-    const rv = RIGHT[t.dir];
-    const ov = RIGHT[t.outDir];
-    const s = sOverride != null ? sOverride : t.s;
-    const k = smooth01(s / 5);
-    const offx = rv.x + (ov.x - rv.x) * k;
-    const offz = rv.z + (ov.z - rv.z) * k;
-    return { x: ctr.x + dv.x * s + offx * LANE_OFFSET, z: ctr.z + dv.z * s + offz * LANE_OFFSET };
-  }
-
-  function chooseOutDir(r, c, dir, rng) {
-    const options = [];
-    const rev = (dir + 2) % 4;
-    for (let d = 0; d < 4; d++) {
-      if (d === rev) continue;
-      if (isRoad(cells, r + DIRS[d][0], c + DIRS[d][1])) options.push(d);
-    }
-    if (!options.length) {
-      // dead-end stub: U-turn
-      if (isRoad(cells, r + DIRS[rev][0], c + DIRS[rev][1])) return rev;
-      return dir;
-    }
-    if (options.includes(dir) && rng() < 0.55) return dir;
-    return options[Math.min(options.length - 1, Math.floor(rng() * options.length))];
-  }
-
-  function trafficFreeAt(x, z, ignore) {
-    for (const t of traffic) {
-      if (t === ignore) continue;
-      const dx = t.x - x;
-      const dz = t.z - z;
-      if (dx * dx + dz * dz < 64) return false;
-    }
-    return true;
-  }
-
-  function relocateTraffic(t, player, minD, maxD) {
-    const pool = [];
-    for (const rc of roadCells) {
-      const ctr = tileCenter(rc.r, rc.c);
-      const dx = ctr.x - player.x;
-      const dz = ctr.z - player.z;
-      const d = Math.hypot(dx, dz);
-      if (d >= minD && d <= maxD) pool.push(rc);
-    }
-    let tile = null;
-    for (let tries = 0; tries < 12 && pool.length; tries++) {
-      const cand = pool[Math.floor(trafficRng() * pool.length)];
-      const ctr = tileCenter(cand.r, cand.c);
-      if (trafficFreeAt(ctr.x, ctr.z, t)) { tile = cand; break; }
-    }
-    if (!tile) tile = pool.length ? pool[Math.floor(trafficRng() * pool.length)] : roadCells[Math.floor(trafficRng() * roadCells.length)];
-    const opts = [];
-    for (let d = 0; d < 4; d++) if (isRoad(cells, tile.r + DIRS[d][0], tile.c + DIRS[d][1])) opts.push(d);
-    t.r = tile.r;
-    t.c = tile.c;
-    t.dir = opts.length ? opts[Math.floor(trafficRng() * opts.length)] : 0;
-    t.outDir = chooseOutDir(t.r, t.c, t.dir, trafficRng);
-    t.s = trafficRng() * 3;
-    t.cur = t.speed * 0.5;
-    t.stun = 0;
-    t.blocked = 0;
-    t.reasonCar = 0;
-    const p = trafficPose(t);
-    t.x = p.x;
-    t.z = p.z;
+  function clearTraffic() {
+    for (const t of traffic) trafficGroup.remove(t.root);
+    traffic = [];
+    trafficState = null;
+    trafficInited = false;
   }
 
   function initTraffic(count, player = { x: 0, z: 30 }) {
+    if (!activeCity) return;
     if (!Object.keys(trafficPaint).length) buildTrafficPaint();
-    for (const t of traffic) {
-      trafficGroup.remove(t.root);
-      t.wheels.length = 0;
-    }
-    traffic.length = 0;
-    trafficRng = mulberry32(((Date.now() & 0xffffffff) ^ (count * 2654435761)) >>> 0);
+    clearTraffic();
+    const rng = mulberry32(((Date.now() & 0xffffffff) ^ (count * 2654435761)) >>> 0);
+    trafficState = createTraffic(activeCity, rng);
     const n = Math.max(0, count | 0);
+    const specs = [];
     for (let i = 0; i < n; i++) {
-      const modelName = TRAFFIC_MODELS[i % TRAFFIC_MODELS.length];
-      const colorIdx = Math.floor(trafficRng() * TRAFFIC_COLORS.length);
-      const mesh = makeTrafficMesh(modelName, colorIdx);
+      const model = TRAFFIC_MODELS[i % TRAFFIC_MODELS.length];
+      const mesh = makeTrafficMesh(model, Math.floor(rng() * TRAFFIC_COLORS.length));
       trafficGroup.add(mesh.root);
-      const t = {
-        id: ++trafficId, model: modelName, root: mesh.root, wheels: mesh.wheels,
-        r: 0, c: 0, dir: 0, outDir: 0, s: 0, speed: 8, cur: 0, stun: 0,
-        blocked: 0, reasonCar: 0, honkAt: -10, x: 0, z: 0, lastYaw: 0,
-        colliderR: COLLIDER_R[modelName] || 1.45, wheelR: WHEEL_R[modelName] || 0.34,
-      };
-      traffic.push(t);
-      relocateTraffic(t, player, TRAFFIC_NEAR_MIN, 112);
+      specs.push({ model, colliderR: COLLIDER_R[model] || 1.45, wheelR: WHEEL_R[model] || 0.34, mesh });
+    }
+    traffic = spawnTraffic(trafficState, specs, player);
+    for (const t of traffic) {
+      t.root = t.mesh.root;
+      t.wheels = t.mesh.wheels;
+      syncTrafficMesh(t, 0);
     }
     trafficInited = true;
   }
 
-  // Per-car stop constraints (red light / car ahead). Returns { stopS, byCar }.
-  function trafficConstraint(t, sigTime, player) {
-    let stopS = Infinity;
-    let byCar = false;
-    const nr = t.r + DIRS[t.dir][0];
-    const nc = t.c + DIRS[t.dir][1];
-    if (isRoad(cells, nr, nc) && signalSet.has(`${nr},${nc}`)) {
-      const st = signalState(sigTime, axisForDir(t.dir));
-      if (st !== 'green') stopS = Math.min(stopS, 10 - TRAFFIC_STOP_BEFORE_CENTER);
-    }
-    // car-following: keep ~6 m behind any car that is ahead in our lane/heading
-    const fwd = DIR_VEC[t.dir];
-    const right = RIGHT[t.dir];
-    for (const o of traffic) {
-      if (o === t) continue;
-      const dx = o.x - t.x;
-      const dz = o.z - t.z;
-      const ahead = dx * fwd.x + dz * fwd.z;
-      if (ahead <= 0.5 || ahead > 13) continue;
-      const lateral = Math.abs(dx * right.x + dz * right.z);
-      if (lateral > 2.1) continue;
-      // ignore cars that are leaving in a different direction at an intersection far ahead
-      const gap = 6.2 + (o.model === 'bus' ? 2.2 : 0);
-      const cand = t.s + ahead - gap;
-      if (cand < stopS) { stopS = cand; byCar = true; }
-    }
-    // the player's taxi is an obstacle too: traffic brakes behind it instead of ramming it
-    if (player && Number.isFinite(player.x)) {
-      const dx = player.x - t.x;
-      const dz = player.z - t.z;
-      const ahead = dx * fwd.x + dz * fwd.z;
-      const lateral = Math.abs(dx * right.x + dz * right.z);
-      if (ahead > 0.5 && ahead <= 13 && lateral <= 2.1) {
-        const cand = t.s + ahead - 5.2;
-        if (cand < stopS) { stopS = cand; byCar = true; }
-      }
-    }
-    return { stopS, byCar };
+  function syncTrafficMesh(t, dt) {
+    t.root.position.set(t.x, ROAD_Y, t.z);
+    t.root.rotation.y = t.yaw;
+    const roll = (t.cur * dt) / t.wheelR;
+    for (const w of t.wheels) w.rotation.x += roll;
   }
 
   function stepTraffic(dt, sigTime, player, honkCb) {
-    if (!traffic.length) return;
-    trafficTime += dt;
-    for (const t of traffic) {
-      const p = trafficPose(t);
-      t.x = p.x;
-      t.z = p.z;
-    }
-    for (const t of traffic) {
-      // 1) far-away cars are moved near the player
-      const fdx = t.x - player.x;
-      const fdz = t.z - player.z;
-      if (fdx * fdx + fdz * fdz > TRAFFIC_FAR * TRAFFIC_FAR) {
-        relocateTraffic(t, player, TRAFFIC_NEAR_MIN, TRAFFIC_NEAR_MAX);
-        continue;
-      }
-      if (t.stun > 0) {
-        t.stun -= dt;
-        t.cur = Math.max(0, t.cur - TRAFFIC_BRAKE * 2 * dt);
-        // still glide forward while stunned (no new acceleration)
-        if (t.cur > 0) advanceTrafficDistance(t, t.cur * dt);
-        continue;
-      }
-      const cons = trafficConstraint(t, sigTime, player);
-      let target = t.speed;
-      let needStop = false;
-      let allowMove = 0;
-      if (cons.stopS < Infinity) {
-        const remain = cons.stopS - t.s;
-        if (remain <= 0.02) { target = 0; needStop = true; allowMove = Math.max(0, remain); }
-        else {
-          const vmax = Math.sqrt(2 * 8.5 * remain);
-          if (vmax < target) { target = vmax; needStop = true; }
-          allowMove = remain;
-        }
-      }
-      // speed control
-      if (t.cur < target) t.cur = Math.min(target, t.cur + TRAFFIC_ACCEL * dt);
-      else if (t.cur > target) t.cur = Math.max(target, t.cur - TRAFFIC_BRAKE * 1.6 * dt);
-      if (t.cur < 0.02) t.cur = 0;
-      let move = t.cur * dt;
-      if (needStop) move = Math.min(move, Math.max(0, allowMove));
-      advanceTrafficDistance(t, move);
-
-      // blocked / honking
-      if (cons.byCar && t.cur < 0.35) {
-        t.blocked += dt;
-        t.reasonCar += dt;
-        if (t.blocked > 1.6 && trafficTime - t.honkAt > 3.2) {
-          t.honkAt = trafficTime;
-          if (honkCb) honkCb(t);
-        }
-      } else {
-        t.blocked = 0;
-      }
-    }
-    // sync meshes
-    for (const t of traffic) {
-      const p = trafficPose(t);
-      t.x = p.x;
-      t.z = p.z;
-      const nxt = trafficPose(t, t.s + 0.7);
-      let yaw = t.lastYaw;
-      if (Math.abs(nxt.x - p.x) + Math.abs(nxt.z - p.z) > 1e-4) yaw = Math.atan2(nxt.x - p.x, nxt.z - p.z);
-      t.lastYaw = yaw;
-      t.root.position.set(p.x, ROAD_Y, p.z);
-      t.root.rotation.y = yaw;
-      const roll = (t.cur * dt) / t.wheelR;
-      for (const w of t.wheels) w.rotation.x += roll;
-    }
+    if (!trafficState) return;
+    stepTrafficNet(trafficState, dt, sigTime, player, honkCb);
+    for (const t of traffic) syncTrafficMesh(t, dt);
   }
 
-  function advanceTrafficDistance(t, dist) {
-    if (!(dist > 0)) return;
-    t.s += dist;
-    let guard = 0;
-    while (t.s >= 10 && guard++ < 4) {
-      const nr = t.r + DIRS[t.dir][0];
-      const nc = t.c + DIRS[t.dir][1];
-      if (!isRoad(cells, nr, nc)) { t.s = 9.99; t.cur = 0; break; }
-      t.r = nr;
-      t.c = nc;
-      t.s -= 10;
-      t.dir = t.outDir;
-      t.outDir = chooseOutDir(t.r, t.c, t.dir, trafficRng);
-    }
-  }
-
-  // Player (circle) vs traffic (circles). Pushes the player out, reflects velocity (restitution 0.3).
+  // Player (circle) vs traffic (circles): pushes the taxi out and reports whose fault it was.
   function collideTraffic(car) {
-    let hit = null;
-    const pr = 1.25;
-    if (!traffic.length) return null;
-    for (const t of traffic) {
-      const p = trafficPose(t);
-      t.x = p.x;
-      t.z = p.z;
-      const dx = car.x - t.x;
-      const dz = car.z - t.z;
-      const d = Math.hypot(dx, dz);
-      const minD = pr + t.colliderR;
-      if (d >= minD || d < 1e-6) continue;
-      const nx = dx / d;
-      const nz = dz / d;
-      const overlap = minD - d;
-      car.x += nx * overlap;
-      car.z += nz * overlap;
-      const dv = DIR_VEC[t.dir];
-      // Who drove into whom? n points from the traffic car to the taxi.
-      const playerInto = -(car.vx * nx + car.vz * nz);
-      const trafficInto = (dv.x * nx + dv.z * nz) * t.cur;
-      const atFault = !(trafficInto > 1 && trafficInto > playerInto);
-      const rvx = car.vx - dv.x * t.cur;
-      const rvz = car.vz - dv.z * t.cur;
-      const vn = rvx * nx + rvz * nz;
-      if (vn < 0) {
-        const j = 1.3 * vn;
-        car.vx -= j * nx;
-        car.vz -= j * nz;
-      }
-      t.stun = Math.max(t.stun, 1.1);
-      t.blocked = 0;
-      if (!hit || overlap > hit.overlap) {
-        hit = {
-          nx, nz, overlap, atFault, speed: Math.max(0, -vn),
-          x: car.x - nx * overlap * 0.5, z: car.z - nz * overlap * 0.5, id: t.id,
-        };
-      }
-    }
-    return hit;
+    if (!trafficState) return null;
+    return collidePlayer(trafficState, car);
   }
 
-  // Red-light running: the player enters a signalised junction tile while its axis is red.
-  const DIR_FROM_STEP = (dr, dc) => (dr === -1 ? 0 : dc === 1 ? 1 : dr === 1 ? 2 : dc === -1 ? 3 : -1);
-  function signalViolationAt(prev, cur, sigTime) {
-    if (!cur) return null;
-    if (!signalSet.has(`${cur.r},${cur.c}`)) return null;
-    if (!prev || (prev.r === cur.r && prev.c === cur.c)) return null;
-    const d = DIR_FROM_STEP(cur.r - prev.r, cur.c - prev.c);
-    if (d < 0) return null;
-    if (Math.abs(cur.r - prev.r) + Math.abs(cur.c - prev.c) !== 1) return null;
-    const axis = axisForDir(d);
-    if (signalState(sigTime, axis) === 'red') return { axis, dir: d, tile: cur };
-    return null;
+  // ================================================================== CITIES
+  let flashAmp = 0;
+  function flash() { flashAmp = 1; }
+
+  function disposeOsmCity() {
+    if (!osmCity) return;
+    cityGroup.remove(osmCity.group);
+    osmCity.meshes.dispose();
+    osmCity.group.traverse((o) => {
+      if (o.isInstancedMesh) o.dispose();
+      // light / prop clones share the model geometry: only free their own (cloned lamp) materials
+      if (o.userData && o.userData.ownMaterials) for (const m of o.userData.ownMaterials) m.dispose();
+    });
+    osmCity = null;
+  }
+
+  // Switch the rendered world: the grid training city or a real (OpenStreetMap) city.
+  function setCity(city) {
+    if (!city || city === activeCity) return;
+    clearOcclusion();
+    clearTraffic();
+    activeCity = city;
+    if (city.kind === 'grid') {
+      disposeOsmCity();
+      gridGroup.visible = true;
+      occluders = gridOccluders;
+      signalLights = gridSignalLights;
+      return;
+    }
+    disposeOsmCity();
+    gridGroup.visible = false;
+    const meshes = buildCityMeshes(city, { lowPower: !shadowsOn });
+    const group = new THREE.Group();
+    group.name = 'osm';
+    group.add(meshes.group);
+    const occ = [];
+    const lights = [];
+    for (const [name, list] of meshes.props) addInstanced(name, list, group, occ);
+    const offsets = new Map(city.signalNodes.map((ni) => [ni, city.nodes[ni].signalOffset || 0]));
+    for (const l of meshes.lights) spawnSignalLight(l.x, l.z, l.ry, l.axis, offsets.get(l.node) || 0, group, lights, occ);
+    cityGroup.add(group);
+    osmCity = { city, meshes, group, occluders: occ, lights };
+    occluders = occ;
+    signalLights = lights;
   }
 
   // ================================================================== STATE + MODES
@@ -835,6 +679,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
 
   function setMode(next) {
     mode = next === 'play' ? 'play' : 'showroom';
+    clearOcclusion();
     camSnapped = false;
     applyModeVisibility();
   }
@@ -843,6 +688,8 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     if (!['chase', 'top', 'hood'].includes(next)) return;
     camMode = next;
     camSnapped = false;
+    camPull = 1;
+    clearOcclusion();
   }
 
   function setRing(ring) {
@@ -908,8 +755,72 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     sun.target.updateMatrixWorld();
   }
 
+  // ------------------------------------------------------------------ camera occlusion
+  // Buildings: the chase camera is pulled in front of them (it never sits inside a block).
+  // Thin props (lamps, trees, traffic lights, stops) and traffic cars between the camera and the taxi are hidden.
+  // Visual building footprints reach ~5.35 m from the tile centre (awnings, balconies), wider than the
+  // 4.5 m collision boxes. The taxi centre never gets closer than 4.5 + CAR_RADIUS = 5.6 m, so it is
+  // always outside these boxes, even with the padding.
+  const SOLID_BOXES = buildBoxes(cells, 5.35).filter((b) => b.kind !== 'park');
+  const CAM_PAD = 0.2;      // keep the near plane off the wall
+  const CAM_MIN_BACK = 0.8; // never closer than this behind the taxi centre
+  const CAM_RISE = 4;       // extra height when fully pulled in
+  const PROP_PAD = 0.25;
+  let hiddenTraffic = [];
+
+  function clearOcclusion() {
+    for (const o of occluders) if (o.hidden) { o.show(); o.hidden = false; }
+    for (const t of hiddenTraffic) t.root.visible = true;
+    hiddenTraffic = [];
+  }
+
+  function resolveCameraOcclusion(car, desiredBack) {
+    const ax = car.x, az = car.z;
+    let bx = camera.position.x, bz = camera.position.z;
+    const len = Math.hypot(bx - ax, bz - az);
+    if (len < 1e-3) { clearOcclusion(); return 1; }
+    // 1) buildings: pull the camera in along the same line (snaps in at once, the lerp eases it back out)
+    const t = activeCity && activeCity.kind !== 'grid'
+      ? cityCameraClearance(activeCity, ax, az, bx, bz, CAM_PAD)
+      : cameraClearance(ax, az, bx, bz, SOLID_BOXES, CAM_PAD);
+    let pull = 1;
+    if (t < 1) {
+      const back = Math.max(CAM_MIN_BACK, t * len);
+      bx = ax + ((bx - ax) / len) * back;
+      bz = az + ((bz - az) / len) * back;
+      camera.position.x = bx;
+      camera.position.z = bz;
+      // the closer it is pulled in, the higher it climbs, so it looks down over the taxi roof
+      pull = Math.min(1, back / Math.max(back, desiredBack || len));
+      camera.position.y = Math.max(camera.position.y, 3 + (1 - pull) * CAM_RISE);
+    }
+    // 2) thin props between the taxi and the camera (only change instance matrices when the state flips)
+    for (const o of occluders) {
+      const blocks = segmentBoxEntry(ax, az, bx, bz, o, PROP_PAD) != null;
+      if (blocks !== o.hidden) {
+        o.hidden = blocks;
+        if (blocks) o.hide(); else o.show();
+      }
+    }
+    // 3) traffic cars the camera is inside of, or that sit right on the sight line
+    for (const tr of hiddenTraffic) tr.root.visible = true;
+    hiddenTraffic = [];
+    const dx = bx - ax, dz = bz - az;
+    const l2 = dx * dx + dz * dz;
+    for (const tr of traffic) {
+      const u = Math.max(0, Math.min(1, ((tr.x - ax) * dx + (tr.z - az) * dz) / l2));
+      const px = ax + dx * u, pz = az + dz * u;
+      if (u > 0.15 && Math.hypot(tr.x - px, tr.z - pz) < tr.colliderR * 0.85) {
+        tr.root.visible = false;
+        hiddenTraffic.push(tr);
+      }
+    }
+    return pull; // 1 = full distance, smaller = pulled in towards the taxi
+  }
+
   // ------------------------------------------------------------------ play camera
   const _look = new THREE.Vector3();
+  let camPull = 1; // last chase-camera pull-in ratio (1 = free, smaller = pulled towards the taxi)
   function framePlayCamera(dt, car) {
     const h = car.heading;
     const sp = Math.abs(car.speed);
@@ -934,7 +845,10 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
       const up = 3 + sp * 0.04;
       _p.set(car.x - Math.sin(h) * back, up, car.z - Math.cos(h) * back);
       if (!camSnapped) camera.position.copy(_p); else camera.position.lerp(_p, 1 - Math.pow(0.001, dt));
-      _look.set(car.x + Math.sin(h) * 6, 1.2, car.z + Math.cos(h) * 6);
+      // when pulled in, aim closer to the taxi so it stays in frame under the higher camera
+      camPull = resolveCameraOcclusion(car, back);
+      const ahead = 6 * camPull;
+      _look.set(car.x + Math.sin(h) * ahead, 1.2, car.z + Math.cos(h) * ahead);
       camera.lookAt(_look);
       camera.fov = 60 + sp * 0.6;
     }
@@ -986,7 +900,8 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     }
 
     // 3D destination arrow floating above the taxi
-    if (arrowCtx) {
+    // the arrow floats 3 m above the taxi: hide it while the camera is pulled in close above the roof
+    if (arrowCtx && (camMode !== 'chase' || camPull > 0.6)) {
       arrowRoot.visible = true;
       const bob = Math.sin(playTime * 3.4) * 0.13;
       arrowRoot.position.set(car.x, 3.15 + bob, car.z);
@@ -998,6 +913,11 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     }
 
     updateSignalMeshes(ctx.signalTime || 0);
+    // speed-camera flash: a short white burst of ambient light
+    if (flashAmp > 0.01) {
+      hemi.intensity = 1.45 + flashAmp * 3.5;
+      flashAmp *= Math.exp(-step * 9);
+    } else if (flashAmp > 0) { flashAmp = 0; hemi.intensity = 1.45; }
 
     if (trafficInited) stepTraffic(step, ctx.signalTime || 0, car, ctx.onHonk || onHonk);
     updatePassenger(step);
@@ -1017,8 +937,8 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   // so leaving the game page and coming back does not leak video memory.
   function dispose() {
     discardPassenger();
-    for (const t of traffic) trafficGroup.remove(t.root);
-    traffic.length = 0;
+    clearTraffic();
+    disposeOsmCity();
     const seen = new Set();
     const free = (x) => {
       if (!x || seen.has(x) || typeof x.dispose !== 'function') return;
@@ -1051,17 +971,17 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     // modes + lifecycle
     setMode, setCameraMode, setPaint, setQuality, setRing, setArrow, frame, resize, dispose, shake,
     // signals + traffic
-    initTraffic, collideTraffic, signalViolationAt, getTraffic: () => traffic,
-    isSignalTile: (r, c) => signalSet.has(`${r},${c}`),
+    initTraffic, collideTraffic, getTraffic: () => traffic, setCity, flash,
     signalStateAt: (time, axis) => signalState(time, axis),
     // passengers
     passengerWait, passengerEnter, passengerCheer, passengerHide,
     // debug / introspection
     get mode() { return mode; },
     get cameraMode() { return camMode; },
-    get trafficTime() { return trafficTime; },
+    get trafficTime() { return trafficState ? trafficState.time : 0; },
+    get city() { return activeCity; },
     get signalLightCount() { return signalLights.length; },
-    get spotCount() { return spots.length; },
+    get spotCount() { return activeCity ? activeCity.spots.length : 0; },
     three: { scene, camera, renderer, sun, playerTaxi, showTaxi },
   };
 }

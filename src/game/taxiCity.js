@@ -12,6 +12,7 @@ export const CURB_OFFSET = 3.3;
 export const PICKUP_MIN_DIST = 40; // metres of road path between the player and the pickup
 export const DEST_MIN_DIST = 40;   // metres of road path between pickup and destination
 export const LANE_OFFSET = 1.75;
+export const TURN_COS = Math.cos(Math.PI / 6); // route bends sharper than 30° count as turns
 
 // R = road, B = building block, P = park, L1..L6 = landmarks (two adjacent tiles: "L" + digit)
 export const CITY_1 = [
@@ -252,12 +253,13 @@ export function nextTurnInfo(carPos, points) {
     return { target: { x: points[n - 1].x, z: points[n - 1].z }, dist: 0, index: n - 1 };
   }
   let turn = n - 1;
+  // A turn is a vertex where the route bends by more than ~30° (real streets curve gently between junctions).
   for (let j = best.seg + 1; j <= n - 2; j++) {
-    const inx = Math.sign(points[j].x - points[j - 1].x);
-    const inz = Math.sign(points[j].z - points[j - 1].z);
-    const outx = Math.sign(points[j + 1].x - points[j].x);
-    const outz = Math.sign(points[j + 1].z - points[j].z);
-    if (inx !== outx || inz !== outz) { turn = j; break; }
+    const inx = points[j].x - points[j - 1].x, inz = points[j].z - points[j - 1].z;
+    const outx = points[j + 1].x - points[j].x, outz = points[j + 1].z - points[j].z;
+    const li = Math.hypot(inx, inz), lo = Math.hypot(outx, outz);
+    if (li < 1e-6 || lo < 1e-6) continue;
+    if ((inx * outx + inz * outz) / (li * lo) < TURN_COS) { turn = j; break; }
   }
   const target = points[turn];
   let dist = 0;
@@ -540,4 +542,35 @@ export function axisForDir(dir) {
 
 export function axisForVelocity(vx, vz) {
   return Math.abs(vx) > Math.abs(vz) ? 'EW' : 'NS';
+}
+
+// ---------------------------------------------------------------------------
+// Camera occlusion (pure 2D helpers on the ground plane, used by the chase camera)
+// ---------------------------------------------------------------------------
+// Where does the segment A->B first enter the axis-aligned box (grown by `pad`)?
+// Returns t in [0, 1] (0 when A is already inside), or null when the segment misses the box.
+export function segmentBoxEntry(ax, az, bx, bz, box, pad = 0) {
+  const minX = box.minX - pad, maxX = box.maxX + pad, minZ = box.minZ - pad, maxZ = box.maxZ + pad;
+  const dx = bx - ax, dz = bz - az;
+  let t0 = 0, t1 = 1;
+  const slab = (p, d, lo, hi) => {
+    if (Math.abs(d) < 1e-12) return p >= lo && p <= hi;
+    let a = (lo - p) / d, b = (hi - p) / d;
+    if (a > b) { const tmp = a; a = b; b = tmp; }
+    if (a > t0) t0 = a;
+    if (b < t1) t1 = b;
+    return t0 <= t1;
+  };
+  if (!slab(ax, dx, minX, maxX) || !slab(az, dz, minZ, maxZ)) return null;
+  return t0;
+}
+
+// Fraction (0..1) of the car->camera segment that is free before it enters the first box.
+export function cameraClearance(ax, az, bx, bz, boxes, pad = 0) {
+  let best = 1;
+  for (const b of boxes) {
+    const t = segmentBoxEntry(ax, az, bx, bz, b, pad);
+    if (t != null && t < best) best = t;
+  }
+  return best;
 }

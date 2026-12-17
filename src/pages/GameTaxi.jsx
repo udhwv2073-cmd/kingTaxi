@@ -2,8 +2,9 @@
 // Simulation rules live in taxiLogic.js / taxiCity.js / taxiSession.js; this component only wires UI, input and audio.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  buyPaint, buyUpgrade, carParams, dailyKey, nitroCapacity, refillNitro, NITRO_SECONDS,
+  buyPaint, buyUpgrade, carParams, nitroCapacity, refillNitro, NITRO_SECONDS,
 } from '../game/taxiLogic.js';
+import { loadCity } from '../game/cityCatalog.js';
 import { nextCamera } from '../game/taxiControls.js';
 import {
   isCoarsePointer, isPortraitViewport, isTouchDevice, mapSize as mapSizeFor, screenQuality, trafficCount,
@@ -12,15 +13,14 @@ import { loadTaxiModels, MODEL_NAMES } from '../game/taxiModels.js';
 import { createTaxiScene } from '../game/taxi3d.js';
 import { createTaxiAudio } from '../game/taxiAudio.js';
 import {
-  createGame, startShift as beginShift, stepPlaying, makeHud, makeMapState, resetInput,
+  createGame, startDay, endDay, requestTow, setCity, stepPlaying, makeHud, makeMapState, resetInput,
 } from '../game/taxiSession.js';
-import { formatDate, isRtl, makeT } from '../i18n/dict.js';
+import { isRtl, makeT } from '../i18n/dict.js';
 import { loadSave, persistSave } from '../lib/save.js';
-import { useLeaderboard } from '../lib/useLeaderboard.js';
 import TaxiHud from '../components/TaxiHud.jsx';
 import GameTouchPad, { createPad, resetPad } from '../components/GameTouchPad.jsx';
 import {
-  GarageScreen, LeaderboardScreen, LoadingScreen, MenuScreen, PauseScreen, SettingsScreen, ShiftOverScreen,
+  CityScreen, DaySummaryScreen, GarageScreen, LoadingScreen, MenuScreen, PauseScreen, SettingsScreen,
 } from '../components/TaxiScreens.jsx';
 import { IconRotate } from '../components/TaxiIcons.jsx';
 
@@ -28,7 +28,7 @@ const GAME_KEYS = new Set([
   'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'ShiftLeft', 'ShiftRight',
 ]);
 const PREVENT_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
-const MUSIC_SCREENS = new Set(['menu', 'garage', 'settings', 'leaderboard', 'results']);
+const MUSIC_SCREENS = new Set(['menu', 'cities', 'garage', 'settings', 'results']);
 
 function isTypingTarget(el) {
   if (!el || typeof el !== 'object') return false;
@@ -77,8 +77,8 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
   const [coarse] = useState(() => forceTouch || isCoarsePointer());
   const t = useMemo(() => makeT(lang), [lang]);
   const rtl = isRtl(lang);
-  const { board, refresh: refreshBoard } = useLeaderboard('taxi');
-  const todayKey = dailyKey(new Date());
+  const [cityLoading, setCityLoading] = useState(null);
+  const [cityError, setCityError] = useState(null);
 
   const [screen, setScreen] = useState('loading');
   const [progress, setProgress] = useState({ done: 0, total: MODEL_NAMES.length });
@@ -217,7 +217,8 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     if (audio) audio.horn();
   }, [unlockAudio]);
 
-  const startShift = useCallback((daily = false) => {
+  // Begin a working day in the city that is already loaded into the game (g.city).
+  const startShift = useCallback(() => {
     const g = getGame();
     const audio = audioRef.current;
     const scene = sceneRef.current;
@@ -246,7 +247,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
       g.calibrateTilt = true;
     }
     resetPad(pad);
-    beginShift(g, { daily });
+    startDay(g);
     if (scene) scene.initTraffic(trafficCount(s.quality, coarse), { x: g.car.x, z: g.car.z });
     mapRef.current = makeMapState(g);
     setMapVisible(true);
@@ -278,9 +279,54 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
   }, [clearInputs, getGame, goScreen]);
 
   const newShift = useCallback(() => {
+    startShift();
+  }, [startShift]);
+
+  // Load a city (fetching its baked OpenStreetMap file once), switch the world to it and start driving.
+  const pickCity = useCallback(async (id) => {
     const g = getGame();
-    startShift(!!g.daily);
+    setCityError(null);
+    setCityLoading(id);
+    try {
+      const city = await loadCity(id, { base: import.meta.env.BASE_URL || '/' });
+      setCity(g, city);
+      setCityLoading(null);
+      startShift();
+    } catch (err) {
+      console.error('[king-taxi] city load failed', err);
+      setCityLoading(null);
+      setCityError(id);
+    }
   }, [getGame, startShift]);
+
+  const openCities = useCallback(() => {
+    setCityError(null);
+    const scene = sceneRef.current;
+    if (scene) scene.setMode('showroom');
+    goScreen('cities');
+  }, [goScreen]);
+
+  // Feierabend: end the working day and show the summary.
+  const finishDay = useCallback(() => {
+    const g = getGame();
+    clearInputs();
+    endDay(g);
+    const next = g.save;
+    saveRef.current = next;
+    setSave(next);
+    setLastResult({ summary: g.summary, wallet: next.coins });
+    setHud(null);
+    resetPad(pad);
+    goScreen('results');
+  }, [clearInputs, getGame, goScreen, pad]);
+
+  const tow = useCallback(() => {
+    const g = getGame();
+    if (screenRef.current !== 'playing' || g.fuel > 0) return;
+    requestTow(g);
+    saveRef.current = g.save;
+    setSave(g.save);
+  }, [getGame]);
 
   const goMenu = useCallback(() => {
     const g = getGame();
@@ -289,13 +335,12 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     clearInputs();
     g.offer = null;
     g.route = null;
-    g.routeTile = null;
-    g.tripRoute = null;
+    g.routeTarget = null;
     g.nav = null;
     g.hold = 0;
     g.holdActive = false;
     g.spawnTimer = 0;
-    g.shift.trip = null;
+    g.day.trip = null;
     g.mapVisible = false;
     setMapVisible(false);
     setHud(null);
@@ -354,14 +399,6 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     }
   }, [getGame, goScreen]);
 
-  const openBoard = useCallback(() => {
-    originRef.current = 'menu';
-    goScreen('leaderboard');
-  }, [goScreen]);
-
-  const closeBoard = useCallback(() => {
-    goScreen('menu');
-  }, [goScreen]);
 
   const handleUpgrade = useCallback((kind) => {
     const g = getGame();
@@ -405,8 +442,8 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
 
   useEffect(() => {
     actionsRef.current = {
-      pause, resume, restart: newShift, newShift, startShift, cycleCamera, horn, toggleMap, goMenu,
-      openGarage, closeGarage, openSettings, closeSettings, openBoard, closeBoard, unlockAudio,
+      pause, resume, restart: finishDay, newShift, startShift, cycleCamera, horn, toggleMap, goMenu,
+      openGarage, closeGarage, openSettings, closeSettings, openCities, unlockAudio, tow,
     };
   });
 
@@ -439,6 +476,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
         audioRef.current = audio;
         g.scene = scene;
         g.audio = audio;
+        scene.setCity(g.city);
         // dev-only QA hook: lets browser tests read the live session (never shipped in production builds)
         if (import.meta.env.DEV && typeof window !== 'undefined') window.__kingTaxi = g;
 
@@ -458,7 +496,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
           g.gamepad = pollGamepad();
           try {
             if (screenRef.current === 'playing') {
-              const ended = stepPlaying(g, rawDt);
+              stepPlaying(g, rawDt);
               audio.setEngine({
                 speed: g.car.speed, throttle: g.input.gas,
                 boost: !!g.input.nitro && g.car.nitroLeft > 0, active: true,
@@ -472,16 +510,6 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
               if (now - lastHud >= 80) {
                 lastHud = now;
                 setHud(makeHud(g, tRef.current, langRef.current));
-              }
-              if (ended) {
-                const next = g.save;
-                saveRef.current = next;
-                setSave(next);
-                setLastResult({ summary: g.summary, result: g.result, date: g.resultDate });
-                setHud(null);
-                resetPad(pad);
-                refreshBoard();
-                goScreen('results');
               }
             } else if (scene.mode === 'showroom') {
               audio.setEngine({ speed: 0, throttle: 0, boost: false, active: false });
@@ -521,7 +549,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
       g.audio = null;
       musicOnRef.current = false;
     };
-  }, [coarse, getGame, goScreen, pad, refreshBoard]);
+  }, [coarse, getGame, goScreen]);
 
   // ---------------------------------------------------------------- keyboard + window blur
   useEffect(() => {
@@ -544,7 +572,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
         else if (scr === 'paused') { e.preventDefault(); A.resume(); }
         else if (scr === 'garage') { e.preventDefault(); A.closeGarage(); }
         else if (scr === 'settings') { e.preventDefault(); A.closeSettings(); }
-        else if (scr === 'leaderboard') { e.preventDefault(); A.closeBoard(); }
+        else if (scr === 'cities') { e.preventDefault(); A.goMenu(); }
         else if (scr === 'results') { e.preventDefault(); A.goMenu(); }
         return;
       }
@@ -563,6 +591,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
         else if (e.code === 'KeyC') A.cycleCamera();
         else if (e.code === 'KeyH') A.horn();
         else if (e.code === 'KeyM') A.toggleMap();
+        else if (e.code === 'KeyT') A.tow();
         return;
       }
 
@@ -576,7 +605,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
       if (e.code === 'Enter' || e.code === 'NumpadEnter') {
         if (e.repeat || typing) return;
         if (isInteractive(e.target) || isInteractive(document.activeElement)) return;
-        if (scr === 'menu') { e.preventDefault(); A.startShift(false); }
+        if (scr === 'menu') { e.preventDefault(); A.openCities(); }
         else if (scr === 'results') { e.preventDefault(); A.newShift(); }
         else if (scr === 'paused') { e.preventDefault(); A.resume(); }
       }
@@ -669,6 +698,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
           onCamera={cycleCamera}
           onHorn={horn}
           onToggleMap={toggleMap}
+          onTow={tow}
         />
       ) : null}
 
@@ -693,13 +723,22 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
           t={t}
           lang={lang}
           save={save}
-          onStart={() => startShift(false)}
-          onDaily={() => startShift(true)}
+          onStart={openCities}
           onGarage={() => openGarage('menu')}
-          onBoard={openBoard}
           onSettings={() => openSettings('menu')}
           onLang={onLang}
-          dailyNote={t('taxi.daily.note', { date: formatDate(todayKey, lang) })}
+        />
+      ) : null}
+
+      {screen === 'cities' ? (
+        <CityScreen
+          t={t}
+          lang={lang}
+          current={save.city}
+          loading={cityLoading}
+          error={cityError}
+          onPick={pickCity}
+          onBack={goMenu}
         />
       ) : null}
 
@@ -711,7 +750,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
           onUpgrade={handleUpgrade}
           onPaint={handlePaint}
           onBack={closeGarage}
-          onStart={() => startShift(false)}
+          onStart={openCities}
         />
       ) : null}
 
@@ -729,16 +768,13 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
         />
       ) : null}
 
-      {screen === 'leaderboard' ? (
-        <LeaderboardScreen t={t} lang={lang} board={board} todayKey={todayKey} onBack={closeBoard} />
-      ) : null}
 
       {screen === 'paused' ? (
         <PauseScreen
           t={t}
           lang={lang}
           onResume={resume}
-          onRestart={newShift}
+          onRestart={finishDay}
           onGarage={() => openGarage('paused')}
           onSettings={() => openSettings('paused')}
           onMenu={goMenu}
@@ -746,13 +782,13 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
       ) : null}
 
       {screen === 'results' && lastResult ? (
-        <ShiftOverScreen
+        <DaySummaryScreen
           t={t}
           lang={lang}
           summary={lastResult.summary}
-          result={lastResult.result}
-          date={lastResult.date}
-          onNewShift={newShift}
+          wallet={lastResult.wallet}
+          onAgain={newShift}
+          onCities={openCities}
           onGarage={() => openGarage('results')}
           onMenu={goMenu}
         />

@@ -6,3 +6,6 @@ npm-debug.log*
 .vite/
 .env
 .env.*
+
+# raw OpenStreetMap downloads (re-fetchable)
+tools/osm/raw/

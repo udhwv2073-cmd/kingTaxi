@@ -7,7 +7,6 @@ export const CAR = Object.freeze({
 });
 
 export const WHEEL_RADIUS = 0.34;
-export const SHIFT_SECONDS = 180;
 export const PICKUP_RADIUS = 4;
 export const PICKUP_MAX_SPEED = 2;
 export const PICKUP_HOLD = 0.6;
@@ -16,17 +15,6 @@ export const WAIT_PATIENCE = 45;      // s — a waiting passenger gives up and 
 export const NITRO_SECONDS = 2;
 export const NITRO_BOOST_SPEED = 1.35;
 export const NITRO_BOOST_ACCEL = 1.6;
-export const COMBO_WINDOW = 15;
-export const COMBO_STEP = 0.1;
-export const COMBO_MAX = 2.0;
-export const ANGRY_FACTOR = 1.8;
-export const FAST_FACTOR = 0.6;
-export const TIP_PAR = 0.25;
-export const TIP_FAST = 0.5;
-export const COLLISION_PENALTY = 5;
-export const SIGNAL_PENALTY = 10;
-export const DELIVERY_TIME = 8;
-export const FAST_DELIVERY_TIME = 4;
 
 // ---------------------------------------------------------------------------
 // Driving physics (verbatim model from the build manual, page 7)
@@ -103,7 +91,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 export function defaultSave() {
   return {
-    coins: 0, best: 0,
+    coins: 0, best: 0, fuel: FUEL_TANK, city: 'training', career: defaultCareer(),
     upgrades: { engine: 0, brakes: 0, handling: 0, nitro: 0 },
     paint: DEFAULT_PAINT, owned: [DEFAULT_PAINT],
     settings: { ...DEFAULT_SETTINGS, controlLang: 'ar' },
@@ -116,8 +104,11 @@ export function mergeSave(raw) {
   if (!raw || typeof raw !== 'object') return base;
   const save = {
     ...base,
-    coins: Number.isFinite(+raw.coins) ? Math.max(0, Math.floor(+raw.coins)) : 0,
+    coins: Number.isFinite(+raw.coins) ? Math.max(0, round2(+raw.coins)) : 0,
     best: Number.isFinite(+raw.best) ? Math.max(0, Math.floor(+raw.best)) : 0,
+    fuel: Number.isFinite(+raw.fuel) ? Math.max(0, Math.min(FUEL_TANK, +raw.fuel)) : FUEL_TANK,
+    city: typeof raw.city === 'string' && /^[a-z0-9-]{1,24}$/.test(raw.city) ? raw.city : 'training',
+    career: mergeCareer(raw.career),
     upgrades: { ...base.upgrades },
     owned: [DEFAULT_PAINT],
     paint: DEFAULT_PAINT,
@@ -151,10 +142,22 @@ export function mergeSave(raw) {
   return save;
 }
 
+function mergeCareer(raw) {
+  const base = defaultCareer();
+  if (!raw || typeof raw !== 'object') return base;
+  const out = { ...base };
+  for (const k of Object.keys(base)) {
+    const v = +raw[k];
+    if (Number.isFinite(v) && v >= 0) out[k] = k === 'earned' || k === 'fines' || k === 'km' ? Math.round(v * 100) / 100 : Math.floor(v);
+  }
+  return out;
+}
+
 export function levelForSave(save) {
   const u = save.upgrades || {};
   const upgrades = UPGRADE_KEYS.reduce((n, k) => n + (u[k] || 0), 0);
-  return 1 + upgrades + Math.floor((save.best || 0) / 2500);
+  const trips = (save.career && save.career.trips) || 0;
+  return 1 + upgrades + Math.floor(trips / 25);
 }
 
 export function upgradeCost(kind, level) {
@@ -173,7 +176,7 @@ export function buyUpgrade(save, kind) {
   if (save.coins < cost) return { ok: false, save, cost, reason: 'coins' };
   const next = {
     ...save,
-    coins: save.coins - cost,
+    coins: round2(save.coins - cost),
     upgrades: { ...save.upgrades, [kind]: level + 1 },
   };
   return { ok: true, save: next, cost };
@@ -185,7 +188,7 @@ export function buyPaint(save, colorId) {
   if (save.coins < PAINT_PRICE) return { ok: false, save, cost: PAINT_PRICE, reason: 'coins' };
   return {
     ok: true, cost: PAINT_PRICE,
-    save: { ...save, coins: save.coins - PAINT_PRICE, paint: colorId, owned: [...save.owned, colorId] },
+    save: { ...save, coins: round2(save.coins - PAINT_PRICE), paint: colorId, owned: [...save.owned, colorId] },
   };
 }
 
@@ -222,97 +225,155 @@ export function refillNitro(car, upgrades) {
 }
 
 // ---------------------------------------------------------------------------
-// Economy: fare, par time, tips, combo, timer
+// Simulator economy: German taximeter, tips, fines, fuel (all amounts in euro)
 // ---------------------------------------------------------------------------
+export const METER_BASE = 4.3;          // Grundpreis
+export const METER_PER_KM = 2.5;        // per kilometre driven with the passenger
+export const METER_WAIT_PER_MIN = 0.6;  // standing / crawling in traffic
+export const METER_WAIT_SPEED = 1.5;    // m/s — below this the meter counts waiting time
+export const FUEL_TANK = 30;            // litres
+export const FUEL_PER_KM = 0.45;        // litres per km cruising (game-scaled city consumption)
+export const FUEL_PER_KM_GAS = 0.35;    // extra litres per km at full throttle
+export const FUEL_IDLE_PER_MIN = 0.02;  // litres per minute with the engine idling
+export const FUEL_PRICE = 1.79;         // euro per litre
+export const FUEL_RATE = 6;             // litres per second at the pump
+export const EMPTY_TANK_POWER = 0.15;   // fraction of engine power left with an empty tank
+export const TOW_FEE = 35;
+export const SPEED_TOLERANCE = 3;       // km/h a speed camera tolerates
+export const PAR_SPEED = 8;             // m/s average city speed a passenger expects
+export const PAR_EXTRA = 20;            // seconds of slack per trip
+
+export function round2(v) {
+  return Math.round(v * 100) / 100;
+}
+
 export function round5(v) {
   return Math.round(v / 5) * 5;
 }
 
-export function computeFare(pathMeters) {
-  return Math.max(20, round5(20 + (4 * Math.max(0, pathMeters)) / 100));
+// Expected meter price for a route (shown before pickup).
+export function estimateFare(pathMeters) {
+  return round2(METER_BASE + (Math.max(0, pathMeters) / 1000) * METER_PER_KM);
 }
 
+// Seconds a passenger finds acceptable for a route.
 export function computePar(pathMeters) {
-  return Math.max(0, pathMeters) / 12 + 6;
+  return Math.max(0, pathMeters) / PAR_SPEED + PAR_EXTRA;
 }
 
-export function tipPercent(elapsed, par) {
-  if (elapsed <= par * FAST_FACTOR) return TIP_FAST;
-  if (elapsed <= par) return TIP_PAR;
-  return 0;
+// German Bußgeldkatalog (inside towns, simplified): fine in euro for km/h over the limit.
+export function speedingFine(overKmh) {
+  if (!(overKmh > 0)) return 0;
+  if (overKmh <= 10) return 30;
+  if (overKmh <= 15) return 50;
+  if (overKmh <= 20) return 70;
+  if (overKmh <= 25) return 115;
+  if (overKmh <= 30) return 180;
+  return 260;
 }
 
-// Full payout breakdown for one delivery.
-//  - tip percentage is chosen from the elapsed time vs par (50% / 25% / 0%)
-//  - every collision during the trip removes 5, every red-light run removes 10 (never below 0)
-export function computePayout({ fare, elapsed, par, collisions = 0, violations = 0, combo = 1 }) {
-  const pct = tipPercent(elapsed, par);
-  const grossTip = Math.round(fare * pct);
-  const penalty = Math.min(grossTip, COLLISION_PENALTY * collisions + SIGNAL_PENALTY * violations);
-  const tip = Math.max(0, grossTip - penalty);
-  const farePaid = Math.round(fare * combo);
-  const veryFast = elapsed <= par * FAST_FACTOR;
-  const timeBonus = DELIVERY_TIME + (veryFast ? FAST_DELIVERY_TIME : 0);
-  return {
-    fare, farePaid, pct, grossTip, penalty, tip, combo,
-    total: farePaid + tip, veryFast, timeBonus,
-  };
+// Litres burnt for `meters` driven with throttle `gas` (0..1) over `dt` seconds.
+export function fuelUse(meters, gas, dt) {
+  const km = Math.max(0, meters) / 1000;
+  return km * (FUEL_PER_KM + FUEL_PER_KM_GAS * Math.max(0, Math.min(1, gas || 0))) + (Math.max(0, dt) / 60) * FUEL_IDLE_PER_MIN;
 }
 
-export function computeTip({ fare, elapsed, par, collisions = 0, violations = 0 }) {
-  return computePayout({ fare, elapsed, par, collisions, violations }).tip;
+// Engine power multiplier for the fuel level (a dry tank leaves the taxi crawling).
+export function fuelPower(fuel) {
+  return fuel > 0 ? 1 : EMPTY_TANK_POWER;
+}
+
+// Fill up: never beyond the tank, never beyond what the wallet pays. Returns { litres, cost }.
+export function refuelAmount(fuel, wallet, dt, rate = FUEL_RATE) {
+  const room = Math.max(0, FUEL_TANK - fuel);
+  const affordable = Math.max(0, wallet) / FUEL_PRICE;
+  const litres = Math.max(0, Math.min(room, affordable, rate * Math.max(0, dt)));
+  return { litres, cost: round2(litres * FUEL_PRICE) };
 }
 
 // ---------------------------------------------------------------------------
-// Shift state machine (plain data, mutated by the functions below)
+// The working day (no timer: the driver ends the day whenever they like)
 // ---------------------------------------------------------------------------
-export function createShift({ daily = false } = {}) {
+export function createDay({ city = 'training' } = {}) {
   return {
-    daily,
-    timeLeft: SHIFT_SECONDS,
+    city,
     elapsed: 0,
-    money: 0,
+    money: 0,        // net earnings today (fares + tips - fines - fuel - tow)
     fares: 0,
     tips: 0,
-    damages: 0,
+    fines: 0,
+    fuelCost: 0,
+    towCost: 0,
     deliveries: 0,
-    angry: 0,
     missed: 0,
-    combo: 1,
-    maxCombo: 1,
-    lastDropoffAt: -Infinity,
     collisions: 0,
     violations: 0,
+    speeding: 0,
+    meters: 0,
+    ratings: [],
     trip: null,
     ended: false,
   };
 }
 
-// Called when a waiting passenger has finished boarding the taxi.
+// Called when a waiting passenger has finished boarding the taxi: the meter starts.
 export function registerPickup(state, info) {
-  const within = state.elapsed - state.lastDropoffAt <= COMBO_WINDOW;
-  state.combo = within ? Math.min(COMBO_MAX, Math.round((state.combo + COMBO_STEP) * 10) / 10) : 1;
-  state.maxCombo = Math.max(state.maxCombo, state.combo);
   state.trip = {
     ...info,
-    fare: info.fare != null ? info.fare : computeFare(info.pathMeters || 0),
+    estimate: info.estimate != null ? info.estimate : estimateFare(info.pathMeters || 0),
     par: info.par != null ? info.par : computePar(info.pathMeters || 0),
+    meter: METER_BASE,
+    meters: 0,
+    waitSeconds: 0,
     elapsed: 0,
     collisions: 0,
     violations: 0,
+    speeding: 0,
     boardedAt: state.elapsed,
   };
-  return state.combo;
+  return state.trip;
 }
 
-export function tripPatience(trip) {
+// Advance the day clock and the running taximeter. moved = metres driven this step, speed in m/s.
+export function tickDay(state, dt, moved = 0, speed = 0) {
+  if (state.ended || !(dt > 0)) return state;
+  state.elapsed += dt;
+  state.meters += Math.max(0, moved);
+  const t = state.trip;
+  if (t) {
+    t.elapsed += dt;
+    t.meters += Math.max(0, moved);
+    if (Math.abs(speed) < METER_WAIT_SPEED) t.waitSeconds += dt;
+    t.meter = round2(METER_BASE + (t.meters / 1000) * METER_PER_KM + (t.waitSeconds / 60) * METER_WAIT_PER_MIN);
+  }
+  return state;
+}
+
+// 0..1 passenger mood during the ride (1 = happy, 0 = furious; drops after par time and with incidents).
+export function tripMood(trip) {
   if (!trip) return 0;
-  return Math.max(0, Math.min(1, 1 - trip.elapsed / trip.par));
+  const late = Math.max(0, trip.elapsed - trip.par) / Math.max(10, trip.par * 0.6);
+  const incidents = trip.collisions * 0.25 + trip.violations * 0.3 + trip.speeding * 0.15;
+  return Math.max(0, Math.min(1, 1 - late - incidents));
 }
 
-export function expectedFare(state) {
-  if (!state.trip) return 0;
-  return Math.round(state.trip.fare * state.combo);
+// Stars 1..5 for a finished trip.
+export function tripRating(trip) {
+  let stars = 5;
+  if (trip.elapsed > trip.par) stars -= 1;
+  if (trip.elapsed > trip.par * 1.5) stars -= 1;
+  stars -= trip.collisions;
+  stars -= trip.violations;
+  stars -= Math.min(2, trip.speeding * 0.5);
+  return Math.max(1, Math.min(5, Math.round(stars)));
+}
+
+// Tip percentage from the rating: 5★ 15%, 4★ 10%, 3★ 5%, else nothing.
+export function tipPercent(stars) {
+  if (stars >= 5) return 0.15;
+  if (stars === 4) return 0.1;
+  if (stars === 3) return 0.05;
+  return 0;
 }
 
 export function registerCollision(state) {
@@ -325,62 +386,84 @@ export function registerViolation(state) {
   if (state.trip) state.trip.violations += 1;
 }
 
-// Advances the trip clock. Returns an event list: [{ type: 'angry' }] when the passenger gives up.
-export function tickShift(state, dt) {
-  if (state.ended) return [];
-  const events = [];
-  state.elapsed += dt;
-  state.timeLeft -= dt;
-  if (state.timeLeft <= 0) {
-    state.timeLeft = 0;
-    state.ended = true;
-    events.push({ type: 'shiftOver' });
-  }
-  if (state.trip) {
-    state.trip.elapsed += dt;
-    if (state.trip.elapsed > state.trip.par * ANGRY_FACTOR) {
-      state.angry += 1;
-      state.trip = null;
-      state.combo = 1;
-      events.push({ type: 'angry' });
-    }
-  }
-  return events;
+// A speed camera flashed the taxi: fine in euro (also annoys a passenger).
+export function registerSpeeding(state, overKmh) {
+  const fine = speedingFine(overKmh);
+  state.speeding += 1;
+  state.fines = round2(state.fines + fine);
+  state.money = round2(state.money - fine);
+  if (state.trip) state.trip.speeding += 1;
+  return fine;
 }
 
+export function registerFuel(state, cost) {
+  state.fuelCost = round2(state.fuelCost + cost);
+  state.money = round2(state.money - cost);
+}
+
+export function registerTow(state, fee = TOW_FEE) {
+  state.towCost = round2(state.towCost + fee);
+  state.money = round2(state.money - fee);
+  return fee;
+}
+
+// Passenger gets out: pay the meter plus a tip that depends on the ride.
 export function completeTrip(state) {
   const t = state.trip;
   if (!t) return null;
-  const pay = computePayout({
-    fare: t.fare, elapsed: t.elapsed, par: t.par,
-    collisions: t.collisions, violations: t.violations, combo: state.combo,
-  });
-  state.fares += pay.farePaid;
-  state.tips += pay.grossTip;
-  state.damages += pay.penalty;
-  state.money += pay.total;
+  const stars = tripRating(t);
+  const fare = round2(t.meter);
+  const tip = round2(Math.round(fare * tipPercent(stars) * 2) / 2); // tips are rounded to 50 cents
+  state.fares = round2(state.fares + fare);
+  state.tips = round2(state.tips + tip);
+  state.money = round2(state.money + fare + tip);
   state.deliveries += 1;
-  state.lastDropoffAt = state.elapsed;
-  state.timeLeft += pay.timeBonus;
+  state.ratings.push(stars);
   state.trip = null;
-  return pay;
+  return { fare, tip, total: round2(fare + tip), stars, meters: t.meters, elapsed: t.elapsed };
 }
 
-export function shiftSummary(state) {
+export function averageRating(ratings) {
+  if (!ratings || !ratings.length) return 0;
+  return Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 10) / 10;
+}
+
+export function daySummary(state) {
   return {
-    daily: state.daily,
+    city: state.city,
     deliveries: state.deliveries,
     fares: state.fares,
     tips: state.tips,
-    maxCombo: state.maxCombo,
-    damages: state.damages,
-    angry: state.angry,
+    fines: state.fines,
+    fuelCost: state.fuelCost,
+    towCost: state.towCost,
     missed: state.missed,
     collisions: state.collisions,
     violations: state.violations,
-    total: state.money,
-    coins: Math.floor(state.money / 10),
+    speeding: state.speeding,
+    km: Math.round(state.meters / 100) / 10,
+    minutes: Math.round(state.elapsed / 60),
+    rating: averageRating(state.ratings),
+    total: round2(state.money),
   };
+}
+
+// Career statistics kept in the save.
+export function addDayToCareer(career, summary) {
+  const c = { ...defaultCareer(), ...(career || {}) };
+  return {
+    days: c.days + 1,
+    trips: c.trips + summary.deliveries,
+    km: Math.round((c.km + summary.km) * 10) / 10,
+    earned: round2(c.earned + summary.fares + summary.tips),
+    fines: round2(c.fines + summary.fines),
+    ratingSum: c.ratingSum + Math.round(summary.rating * summary.deliveries),
+    ratingCount: c.ratingCount + summary.deliveries,
+  };
+}
+
+export function defaultCareer() {
+  return { days: 0, trips: 0, km: 0, earned: 0, fines: 0, ratingSum: 0, ratingCount: 0 };
 }
 
 // ---------------------------------------------------------------------------

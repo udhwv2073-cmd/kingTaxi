@@ -3057,3 +3057,62 @@
     padding: 6px 8px;
   }
 }
+
+/* ---------------------------------------------------------------- simulator: speed limit, fuel, tow */
+.hud-limit {
+  position: absolute;
+  top: -22px;
+  left: -22px;
+  width: 50px;
+  height: 50px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 6px solid #d92d20;
+  color: #111827;
+  font-size: 17px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4);
+}
+.hud-limit.is-over {
+  animation: limit-pulse 0.6s ease-in-out infinite alternate;
+}
+@keyframes limit-pulse {
+  from { transform: scale(1); }
+  to { transform: scale(1.12); box-shadow: 0 0 0 6px rgba(217, 45, 32, 0.35); }
+}
+.hud-speed { position: absolute; }
+.hud-fuel > svg { color: #f59e0b; }
+.hud-fuel .hud-bar-fill { display: block; height: 100%; border-radius: inherit; }
+.hud-tow { margin-top: 4px; white-space: nowrap; }
+.hud-meter { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- city choice */
+.city-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
+}
+.city-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px;
+  border-radius: 16px;
+  text-align: start;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+.city-card strong { font-size: 18px; }
+.city-card > span { font-size: 13px; color: #94a3b8; }
+.city-card .city-state { margin-top: 8px; display: inline-flex; align-items: center; gap: 6px; color: #f6c21b; font-weight: 800; }
+.city-card:hover:not(:disabled), .city-card.is-active { border-color: #f6c21b; background: rgba(246, 194, 27, 0.1); }
+.city-card.is-locked { opacity: 0.55; cursor: not-allowed; }
+.city-card.is-locked .city-state { color: #94a3b8; }
+.career-row { margin: 0 0 14px; color: #cbd5e1; font-weight: 700; }
+.btn.is-unaffordable:disabled { opacity: 0.55; cursor: not-allowed; }

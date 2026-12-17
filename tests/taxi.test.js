@@ -8,31 +8,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  CAR, WHEEL_RADIUS, SHIFT_SECONDS, PICKUP_HOLD, PICKUP_MAX_SPEED, NITRO_SECONDS,
-  NITRO_BOOST_SPEED, NITRO_BOOST_ACCEL, COMBO_WINDOW, COMBO_MAX, ANGRY_FACTOR, FAST_FACTOR,
-  COLLISION_PENALTY, SIGNAL_PENALTY, DELIVERY_TIME, FAST_DELIVERY_TIME, DROPOFF_MAX_SPEED, WAIT_PATIENCE,
+  CAR, WHEEL_RADIUS, NITRO_SECONDS,
+  NITRO_BOOST_SPEED, NITRO_BOOST_ACCEL,
   createCar, stepCar, updateWheels,
   UPGRADES, UPGRADE_KEYS, PAINTS, PAINT_PRICE, DEFAULT_PAINT, DEFAULT_SETTINGS,
   defaultSave, mergeSave, levelForSave, upgradeCost, buyUpgrade, buyPaint, selectPaint,
   carParams, nitroCapacity, refillNitro,
-  computeFare, computePar, tipPercent, computePayout, computeTip, round5,
-  createShift, registerPickup, tripPatience, expectedFare, registerCollision, registerViolation,
-  tickShift, completeTrip, shiftSummary, dailyKey, dailySeed, dailyChallenge, mulberry32, hashString,
+  dailyKey, dailySeed, dailyChallenge, mulberry32, hashString,
 } from '../src/game/taxiLogic.js';
 import {
-  GRID, TILE, WORLD_HALF, CAR_RADIUS, CURB_OFFSET, LANE_OFFSET, CITY_1, START, DIRS, DIR_VEC,
+  GRID, TILE, WORLD_HALF, CAR_RADIUS, CURB_OFFSET, CITY_1, START, DIRS, DIR_VEC,
   ROAD_CANON, LANDMARKS, STREET_KEYS, PICKUP_MIN_DIST, DEST_MIN_DIST,
   parseCity, isRoad, inBounds, tileCenter, worldToTile, roadMask, popcount, rotateMask, tileForMask,
   roadTiles, intersections, bfsTiles, findPath, pathPoints, pathLength, polylineLength,
   nextTurnInfo, navigationInfo, buildBoxes, resolveBuildings, circleHitsBoxes, advanceCar,
   curbSpots, choosePassenger, ringCategory, ringColor, signalState, axisForDir, axisForVelocity,
-  SIGNAL_CYCLE, SIGNAL_GREEN, SIGNAL_YELLOW,
+  SIGNAL_CYCLE, SIGNAL_GREEN, SIGNAL_YELLOW, segmentBoxEntry, cameraClearance,
 } from '../src/game/taxiCity.js';
 import {
-  TOAST_TTL, SPAWN_DELAY, COLLISION_COOLDOWN, DEST_RING_COLOR,
-  CELLS, BOXES, SPOTS, createGame, startShift, stepPlaying, buildInput, resetInput,
-  pushToast, pruneToasts, fmtVars, addOffer, refreshNav, completeTripNow, finishShift, vibrate,
-  makeHud, makeMapState,
+  TOAST_TTL, DEST_RING_COLOR, createGame, startDay, stepPlaying, buildInput, resetInput, pushToast, pruneToasts,
+  vibrate, makeMapState,
 } from '../src/game/taxiSession.js';
 import {
   clamp, steerFromGamma, smoothSteer, readKeyboardKeys, gamepadInput, nextCamera,
@@ -49,6 +44,10 @@ import {
   addCoins, recordBest, submitScore, loadBoard, clearBoard,
 } from '../src/lib/save.js';
 
+// The classic grid map stays the training ground; its pure helpers are still tested directly.
+const CELLS = parseCity(CITY_1);
+const BOXES = buildBoxes(CELLS);
+const SPOTS = curbSpots(CELLS);
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DT = 1 / 60;
 
@@ -103,12 +102,12 @@ function makeAudio() {
   return a;
 }
 
-function newSession(seed = 101, { daily = false, now = new Date(2026, 0, 15), save = null } = {}) {
+function newSession(seed = 101, { save = null } = {}) {
   const g = createGame({ seed, rng: mulberry32(seed) });
   g.scene = makeScene();
   g.audio = makeAudio();
   if (save) g.save = save;
-  startShift(g, { daily, now });
+  startDay(g);
   return g;
 }
 
@@ -120,12 +119,7 @@ function placeCar(g, x, z, heading = 0) {
 
 function stepSeconds(g, seconds, dt = DT) {
   const n = Math.max(1, Math.round(seconds / dt));
-  let ended = false;
-  for (let i = 0; i < n; i++) {
-    ended = stepPlaying(g, dt);
-    if (ended) break;
-  }
-  return ended;
+  for (let i = 0; i < n; i++) stepPlaying(g, dt);
 }
 
 // Board the waiting passenger by teleporting onto the pickup ring and waiting out the hold.
@@ -133,21 +127,8 @@ function boardNow(g, seconds = 0.7) {
   assert.ok(g.offer, 'expected an active offer');
   placeCar(g, g.offer.pickup.x, g.offer.pickup.z);
   stepSeconds(g, seconds);
-  assert.ok(g.shift.trip, 'passenger should have boarded');
-  return g.shift.trip;
-}
-
-// A stationary road point at least `minDist` metres away from every given position.
-function safeRoadPoint(g, positions, minDist = 8) {
-  for (let r = 0; r < GRID; r++) {
-    for (let c = 0; c < GRID; c++) {
-      if (!isRoad(CELLS, r, c)) continue;
-      const p = tileCenter(r, c);
-      const far = positions.every((q) => !q || Math.hypot(p.x - q.x, p.z - q.z) >= minDist);
-      if (far) return p;
-    }
-  }
-  throw new Error('no safe road point found');
+  assert.ok(g.day.trip, 'passenger should have boarded');
+  return g.day.trip;
 }
 
 function last(arr) {
@@ -384,7 +365,7 @@ test('mergeSave repairs partial, corrupt and out-of-range saves', () => {
       sound: false, music: false, vibrate: false, controlLang: 'de', tiltSens: 9,
     },
   });
-  assert.equal(s.coins, 120);
+  assert.equal(s.coins, 120.9, 'the wallet keeps euro cents');
   assert.equal(s.best, 0);
   assert.deepEqual(s.upgrades, { engine: 5, brakes: 0, handling: 2, nitro: 1 });
   assert.deepEqual([...s.owned].sort(), [DEFAULT_PAINT, PAINTS[1].id].sort());
@@ -415,182 +396,12 @@ test('mergeSave repairs partial, corrupt and out-of-range saves', () => {
   assert.equal(b.upgrades.engine, 0);
   assert.equal(b.owned.length, 1);
   assert.equal(levelForSave(defaultSave()), 1);
-  assert.equal(levelForSave({ upgrades: { engine: 1, brakes: 1 }, best: 5000 }), 5);
+  assert.equal(levelForSave({ upgrades: { engine: 1, brakes: 1 }, career: { trips: 50 } }), 5, 'one level per 25 trips');
 });
 
 // ---------------------------------------------------------------------------
 // 3. Economy, tips, combo, shift state machine (manual pp.8-10)
 // ---------------------------------------------------------------------------
-test('fares and par times follow the manual formula', () => {
-  assert.equal(computeFare(0), 20);
-  assert.equal(computeFare(30), 20);
-  assert.equal(computeFare(100), 25);
-  assert.equal(computeFare(130.5), 25);
-  assert.equal(computeFare(250), 30);
-  assert.equal(computeFare(-100), 20, 'negative distance is clamped');
-  assert.equal(round5(22.5), 25);
-  assert.equal(computePar(0), 6);
-  assert.ok(Math.abs(computePar(40) - (40 / 12 + 6)) < 1e-9);
-  assert.equal(computePar(120), 16);
-  assert.equal(computePar(-5), 6);
-});
-
-test('tips are 50% very fast, 25% on par and 0% late', () => {
-  const par = 10;
-  assert.equal(tipPercent(0, par), 0.5);
-  assert.equal(tipPercent(6, par), 0.5);
-  assert.equal(tipPercent(6.001, par), 0.25);
-  assert.equal(tipPercent(10, par), 0.25);
-  assert.equal(tipPercent(10.001, par), 0);
-  const pay = computePayout({ fare: 40, elapsed: 5, par: 10, collisions: 1, combo: 1.2 });
-  assert.equal(pay.pct, 0.5);
-  assert.equal(pay.grossTip, 20);
-  assert.equal(pay.penalty, 5);
-  assert.equal(pay.tip, 15);
-  assert.equal(pay.farePaid, 48);
-  assert.equal(pay.total, 63);
-  assert.equal(pay.veryFast, true);
-  assert.equal(pay.timeBonus, DELIVERY_TIME + FAST_DELIVERY_TIME);
-  const normal = computePayout({ fare: 40, elapsed: 8, par: 10 });
-  assert.equal(normal.pct, 0.25);
-  assert.equal(normal.grossTip, 10);
-  assert.equal(normal.tip, 10);
-  assert.equal(normal.farePaid, 40);
-  assert.equal(normal.total, 50);
-  assert.equal(normal.timeBonus, DELIVERY_TIME);
-  const late = computePayout({ fare: 40, elapsed: 12, par: 10 });
-  assert.equal(late.pct, 0);
-  assert.equal(late.tip, 0);
-  assert.equal(late.total, 40);
-  assert.equal(late.veryFast, false);
-});
-
-test('collision and red-light penalties come out of the tip, never below zero', () => {
-  const capped = computePayout({ fare: 40, elapsed: 2, par: 10, collisions: 3, violations: 1 });
-  assert.equal(capped.grossTip, 20);
-  assert.equal(capped.penalty, 20);
-  assert.equal(capped.tip, 0);
-  assert.equal(capped.total, 40);
-  const signal = computePayout({ fare: 100, elapsed: 2, par: 10, violations: 1 });
-  assert.equal(signal.penalty, SIGNAL_PENALTY);
-  assert.equal(signal.tip, 40);
-  assert.equal(signal.total, 140);
-  assert.equal(computeTip({ fare: 40, elapsed: 5, par: 10, collisions: 1 }), 15);
-  assert.equal(computePayout({ fare: 20, elapsed: 0, par: 10 }).farePaid, 20);
-  assert.equal(computePayout({ fare: 25, elapsed: 0, par: 10, combo: 1.1 }).farePaid, 28);
-});
-
-test('registerPickup builds a trip, collisions and violations count per trip', () => {
-  const s = createShift();
-  assert.equal(s.timeLeft, SHIFT_SECONDS);
-  assert.equal(s.trip, null);
-  assert.equal(registerPickup(s, { pathMeters: 100 }), 1);
-  assert.ok(s.trip);
-  assert.equal(s.trip.fare, 25);
-  assert.ok(Math.abs(s.trip.par - computePar(100)) < 1e-9);
-  assert.equal(s.trip.elapsed, 0);
-  assert.equal(s.trip.collisions, 0);
-  assert.equal(expectedFare(s), 25);
-  assert.equal(tripPatience(s.trip), 1);
-  registerCollision(s);
-  registerViolation(s);
-  registerViolation(s);
-  assert.equal(s.collisions, 1);
-  assert.equal(s.violations, 2);
-  assert.equal(s.trip.collisions, 1);
-  assert.equal(s.trip.violations, 2);
-  s.trip.elapsed = s.trip.par;
-  assert.equal(tripPatience(s.trip), 0);
-  assert.equal(tripPatience(null), 0);
-  const explicit = createShift();
-  registerPickup(explicit, { fare: 77, par: 3, passengerIndex: 2 });
-  assert.equal(explicit.trip.fare, 77);
-  assert.equal(explicit.trip.par, 3);
-});
-
-test('completeTrip pays the fare, tracks totals and adds the delivery time bonus', () => {
-  const s = createShift();
-  registerPickup(s, { fare: 40, par: 10 });
-  s.elapsed = 5;
-  s.trip.elapsed = 5;
-  registerCollision(s);
-  const before = s.timeLeft;
-  const pay = completeTrip(s);
-  assert.equal(pay.tip, 15, 'gross tip 20 minus one collision (5)');
-  assert.equal(pay.total, 55);
-  assert.equal(s.fares, 40);
-  assert.equal(s.tips, 20);
-  assert.equal(s.damages, 5);
-  assert.equal(s.money, 55);
-  assert.equal(s.deliveries, 1);
-  assert.equal(s.lastDropoffAt, 5);
-  assert.equal(s.timeLeft, before + pay.timeBonus);
-  assert.equal(s.trip, null);
-  assert.equal(completeTrip(s), null);
-  assert.equal(s.money, 55);
-  const summary = shiftSummary(s);
-  assert.equal(summary.total, 55);
-  assert.equal(summary.coins, 5);
-  assert.equal(summary.deliveries, 1);
-  assert.equal(summary.fares, 40);
-  assert.equal(summary.tips, 20);
-  assert.equal(summary.damages, 5);
-  assert.equal(summary.collisions, 1);
-  assert.equal(summary.daily, false);
-});
-
-test('combo rises within 15 s of a dropoff, caps at 2.0 and resets after the window', () => {
-  const s = createShift();
-  s.elapsed = 100;
-  assert.equal(registerPickup(s, { fare: 20, par: 10 }), 1, 'first trip starts at 1.0');
-  completeTrip(s);
-  s.elapsed = 110;
-  assert.equal(registerPickup(s, { fare: 20, par: 10 }), 1.1);
-  completeTrip(s);
-  s.elapsed = 124;
-  assert.equal(registerPickup(s, { fare: 20, par: 10 }), 1.2);
-  completeTrip(s);
-  s.elapsed = 140;
-  assert.equal(registerPickup(s, { fare: 20, par: 10 }), 1, 'gap above 15 s resets the combo');
-  completeTrip(s);
-  for (let i = 0; i < 20; i++) {
-    s.elapsed += 1;
-    registerPickup(s, { fare: 20, par: 10 });
-    completeTrip(s);
-  }
-  assert.equal(s.combo, COMBO_MAX);
-  assert.equal(s.maxCombo, COMBO_MAX);
-  assert.equal(COMBO_WINDOW, 15);
-});
-
-test('angry passengers bail after 1.8x par, and the shift ends at 180 s', () => {
-  const s = createShift();
-  registerPickup(s, { fare: 20, par: 10 });
-  s.combo = 1.5;
-  s.trip.elapsed = 17.9;
-  assert.deepEqual(tickShift(s, 0.05), [], 'no anger before 1.8x par');
-  s.trip.elapsed = 18;
-  const events = tickShift(s, 0.001);
-  assert.ok(events.some((e) => e.type === 'angry'));
-  assert.equal(s.angry, 1);
-  assert.equal(s.trip, null);
-  assert.equal(s.combo, 1);
-  const end = createShift();
-  end.timeLeft = 5;
-  assert.deepEqual(tickShift(end, 4.9), []);
-  const over = tickShift(end, 0.2);
-  assert.ok(over.some((e) => e.type === 'shiftOver'));
-  assert.equal(end.ended, true);
-  assert.equal(end.timeLeft, 0);
-  const late = end.elapsed;
-  assert.deepEqual(tickShift(end, 5), [], 'no events after the shift ended');
-  assert.equal(end.elapsed, late);
-  assert.equal(ANGRY_FACTOR, 1.8);
-  assert.equal(FAST_FACTOR, 0.6);
-  assert.equal(DELIVERY_TIME, 8);
-  assert.equal(FAST_DELIVERY_TIME, 4);
-});
-
 test('daily challenge keys and seeds are stable and date-driven', () => {
   assert.equal(dailyKey(new Date(2026, 0, 5)), '2026-01-05');
   assert.equal(dailyKey(new Date(2026, 11, 31)), '2026-12-31');
@@ -865,410 +676,6 @@ test('ring categories split at 50 m and 90 m with the manual colours', () => {
 
 // ---------------------------------------------------------------------------
 // 5. Session flow with fake scene + audio (manual pp.8-12, acceptance #4, #9)
-// ---------------------------------------------------------------------------
-test('startShift resets the shift and spawns an offer with ring, arrow, route and saved upgrades', () => {
-  const g = newSession(101);
-  assert.equal(g.shift.timeLeft, SHIFT_SECONDS);
-  assert.equal(g.shift.ended, false);
-  assert.equal(g.shift.money, 0);
-  assert.ok(g.offer);
-  assert.equal(g.offer.fare, computeFare(g.offer.pathMeters));
-  assert.ok(Math.abs(g.offer.par - computePar(g.offer.pathMeters)) < 1e-9);
-  assert.ok(g.offer.pathMeters >= 40);
-  assert.equal(g.offer.category, ringCategory(g.offer.pathMeters));
-  assert.equal(g.mapVisible, true);
-  assert.equal(g.hold, 0);
-  assert.equal(g.car.x, tileCenter(START.r, START.c).x + LANE_OFFSET);
-  assert.equal(g.car.z, tileCenter(START.r, START.c).z);
-  assert.equal(g.car.heading, START.heading);
-  assert.equal(g.nitroCap, NITRO_SECONDS);
-  assert.equal(g.car.nitroLeft, NITRO_SECONDS);
-  assert.ok(g.route && g.route.length >= 2);
-  assert.ok(g.nav && g.nav.target);
-
-  assert.equal(g.scene.waits.length, 1);
-  assert.equal(last(g.scene.waits).index, g.offer.passengerIndex);
-  assert.deepEqual(last(g.scene.waits).pos, g.offer.pickup);
-  assert.deepEqual(last(g.scene.rings), {
-    x: g.offer.pickup.x, z: g.offer.pickup.z, color: ringColor(g.offer.category), category: g.offer.category,
-  });
-  assert.deepEqual(last(g.scene.arrows), g.nav.target);
-
-  const save = { ...defaultSave(), upgrades: { engine: 3, brakes: 2, handling: 1, nitro: 2 } };
-  const g2 = newSession(7, { save });
-  assert.equal(g2.nitroCap, 3 * NITRO_SECONDS);
-  assert.equal(g2.car.nitroLeft, 3 * NITRO_SECONDS);
-  assert.ok(Math.abs(g2.params.maxSpeed - CAR.maxSpeed * 1.18) < 1e-9);
-  assert.ok(Math.abs(g2.params.accel - CAR.accel * 1.24) < 1e-9);
-  assert.ok(Math.abs(g2.params.brake - CAR.brake * 1.2) < 1e-9);
-  assert.ok(Math.abs(g2.params.grip - CAR.grip * 1.08) < 1e-9);
-  assert.ok(Math.abs(g2.params.steerMax - CAR.steerMax * 1.03) < 1e-9);
-
-  // Daily shifts use the date seed, so everyone gets the same passengers on the same day.
-  const a = createGame();
-  a.scene = makeScene();
-  a.audio = makeAudio();
-  startShift(a, { daily: true, now: new Date(2026, 0, 15, 9, 0) });
-  const b = createGame();
-  b.scene = makeScene();
-  b.audio = makeAudio();
-  startShift(b, { daily: true, now: new Date(2026, 0, 15, 23, 30) });
-  assert.equal(a.shift.daily, true);
-  assert.equal(a.dateKey, '2026-01-15');
-  assert.deepEqual(a.offer.pickup, b.offer.pickup);
-  assert.deepEqual(a.offer.dest, b.offer.dest);
-  assert.equal(a.offer.passengerIndex, b.offer.passengerIndex);
-  assert.equal(a.offer.fare, b.offer.fare);
-  assert.equal(a.offer.pathMeters, b.offer.pathMeters);
-});
-
-test('passenger boards 0.6 s after stopping inside the pickup ring, then ring and arrow switch to the destination', () => {
-  const g = newSession(101);
-  const offer = g.offer;
-  placeCar(g, offer.pickup.x, offer.pickup.z);
-  stepSeconds(g, 0.5);
-  assert.equal(g.shift.trip, null, 'not boarded before 0.6 s');
-  assert.equal(g.holdActive, true);
-  assert.equal(g.scene.enters, 1, 'boarding animation starts once');
-  assert.equal(g.audio.doors, 1);
-  assert.ok(g.hold >= 0.49 && g.hold < 0.51);
-  const hud0 = makeHud(g, makeT('en'), 'en');
-  assert.ok(hud0.offer.holding > 0.45 && hud0.offer.holding < 0.55);
-  assert.equal(hud0.offer.holdTime, PICKUP_HOLD);
-  assert.equal(hud0.offer.name, translate('en', offer.nameKey));
-  assert.equal(hud0.offer.dest, translate('en', offer.destI18nKey));
-
-  stepSeconds(g, 0.2);
-  assert.ok(g.shift.trip, 'boarded after 0.6 s');
-  assert.equal(g.offer, null);
-  assert.equal(g.holdActive, false);
-  assert.equal(g.scene.enters, 1, 'no second enter trigger for the same hold');
-  const trip = g.shift.trip;
-  assert.equal(trip.fare, offer.fare);
-  assert.ok(Math.abs(trip.par - offer.par) < 1e-9);
-  assert.deepEqual(trip.dest, offer.dest);
-  assert.equal(trip.passengerIndex, offer.passengerIndex);
-  assert.equal(g.scene.rings.length, 2);
-  assert.deepEqual(last(g.scene.rings), { x: offer.dest.x, z: offer.dest.z, color: DEST_RING_COLOR });
-  assert.ok(g.toasts.some((x) => x.key === 'taxi.pickup.boarded'));
-
-  const hud = makeHud(g, makeT('en'), 'en');
-  assert.equal(hud.offer, null);
-  assert.equal(hud.trip.name, translate('en', offer.nameKey));
-  assert.equal(hud.trip.dest, translate('en', offer.destI18nKey));
-  assert.equal(hud.trip.paid, Math.round(offer.fare * g.shift.combo));
-  assert.equal(hud.trip.combo, 1);
-  assert.ok(hud.trip.patience <= 1 && hud.trip.patience > 0.9);
-  const arrow = last(g.scene.arrows);
-  assert.ok(arrow, 'destination arrow visible');
-  const map = makeMapState(g);
-  assert.equal(map.pickup, null);
-  assert.deepEqual(map.dest, { x: offer.dest.x, z: offer.dest.z });
-  assert.ok(map.route.length > 1);
-});
-
-test('pickup hold resets when leaving the ring and refuses to count while moving at 2 m/s or more', () => {
-  const g = newSession(101);
-  const offer = g.offer;
-  placeCar(g, offer.pickup.x, offer.pickup.z);
-  stepSeconds(g, 0.3);
-  assert.equal(g.holdActive, true);
-  const waitsBefore = g.scene.waits.length;
-  const away = safeRoadPoint(g, [offer.pickup, offer.dest], 12);
-  placeCar(g, away.x, away.z);
-  stepSeconds(g, 0.1);
-  assert.equal(g.holdActive, false);
-  assert.equal(g.hold, 0);
-  assert.equal(offer.holding, 0);
-  assert.equal(g.shift.trip, null);
-  assert.equal(g.scene.waits.length, waitsBefore + 1, 'passenger walks back to the ring');
-  assert.equal(g.scene.enters, 1);
-
-  // Re-entering restarts the full hold.
-  placeCar(g, offer.pickup.x, offer.pickup.z);
-  stepSeconds(g, 0.5);
-  assert.equal(g.shift.trip, null);
-  assert.ok(g.holdActive);
-  stepSeconds(g, 0.15);
-  assert.ok(g.shift.trip, 'boards after a full hold');
-
-  // Moving faster than 2 m/s inside the ring does not count towards boarding.
-  const fast = newSession(101);
-  const offer2 = fast.offer;
-  placeCar(fast, offer2.pickup.x, offer2.pickup.z);
-  fast.car.vx = 3;
-  stepPlaying(fast, DT);
-  assert.ok(Math.hypot(fast.car.vx, fast.car.vz) >= PICKUP_MAX_SPEED, 'still above the speed limit');
-  assert.equal(fast.holdActive, false);
-  assert.equal(fast.hold, 0);
-  assert.equal(fast.scene.enters, 0);
-  assert.equal(fast.shift.trip, null);
-});
-
-test('delivery pays fare + tip, refills nitro, adds time, cheers and spawns a passenger after 1.6 s', () => {
-  const g = newSession(101);
-  const offer = g.offer;
-  const trip = boardNow(g);
-  assert.ok(g.audio.doors >= 1);
-  g.car.nitroLeft = 0;
-  placeCar(g, trip.dest.x, trip.dest.z);
-  const timeBefore = g.shift.timeLeft;
-  stepPlaying(g, DT);
-  assert.equal(g.shift.trip, null);
-  assert.equal(g.shift.deliveries, 1);
-  const tip = Math.round(offer.fare * 0.5);
-  const total = offer.fare + tip;
-  assert.equal(g.shift.money, total);
-  assert.equal(g.shift.fares, offer.fare);
-  assert.equal(g.shift.tips, tip);
-  assert.equal(g.shift.damages, 0);
-  assert.ok(Math.abs(g.shift.timeLeft - (timeBefore - DT + DELIVERY_TIME + FAST_DELIVERY_TIME)) < 1e-9);
-  assert.equal(g.car.nitroLeft, g.nitroCap, 'nitro refilled on delivery');
-  assert.equal(g.scene.cheers.length, 1);
-  assert.equal(g.scene.cheers[0].index, offer.passengerIndex);
-  assert.deepEqual(g.scene.cheers[0].pos, offer.dest);
-  assert.deepEqual(last(g.scene.rings), null);
-  assert.equal(last(g.scene.arrows), null);
-  assert.equal(g.audio.cashes, 1);
-  assert.equal(g.audio.combos, 1);
-  assert.deepEqual(g.toasts.map((x) => x.key), ['taxi.pickup.boarded', 'taxi.toast.delivered', 'taxi.toast.fast', 'taxi.toast.timeBonus']);
-  assert.equal(g.offer, null);
-  assert.ok(Math.abs(g.spawnTimer - SPAWN_DELAY) < 1e-9);
-  const hud = makeHud(g, makeT('ar'), 'ar');
-  assert.equal(hud.offer, null);
-  assert.equal(hud.trip, null);
-  assert.equal(hud.toasts.length, 4);
-  assert.ok(hud.toasts[1].text.includes(formatNum(total, 'ar')));
-  assert.ok(hud.toasts[3].text.includes(formatNum(DELIVERY_TIME + FAST_DELIVERY_TIME, 'ar')));
-  const map = makeMapState(g);
-  assert.equal(map.pickup, null);
-  assert.equal(map.dest, null);
-
-  // Next passenger appears after the 1.6 s spawn delay.
-  stepSeconds(g, 1.5);
-  assert.equal(g.offer, null);
-  stepSeconds(g, 0.2);
-  assert.ok(g.offer, 'new offer after 1.6 s');
-  assert.equal(g.scene.waits.length, 2);
-  assert.equal(last(g.scene.rings).x, g.offer.pickup.x);
-  assert.ok(last(g.scene.rings).color);
-  assert.ok(last(g.scene.arrows));
-
-  // Boarding the next passenger within 15 s of the drop-off raises the combo to 1.1.
-  boardNow(g);
-  assert.equal(g.shift.combo, 1.1);
-  assert.equal(expectedFare(g.shift), Math.round(g.shift.trip.fare * 1.1));
-  const hud2 = makeHud(g, makeT('en'), 'en');
-  assert.equal(hud2.trip.combo, 1.1);
-  assert.equal(hud2.trip.paid, Math.round(g.shift.trip.fare * 1.1));
-});
-
-test('a passenger kept waiting past 1.8x par leaves angry, resets the combo and a new offer spawns after 1.6 s', () => {
-  const g = newSession(101);
-  const trip = boardNow(g);
-  const away = safeRoadPoint(g, [trip.dest], 12);
-  placeCar(g, away.x, away.z);
-  g.shift.combo = 1.5;
-  g.shift.trip.elapsed = trip.par * ANGRY_FACTOR + 0.01;
-  const hidesBefore = g.scene.hides;
-  stepPlaying(g, DT);
-  assert.equal(g.shift.trip, null);
-  assert.equal(g.shift.angry, 1);
-  assert.equal(g.shift.combo, 1);
-  assert.equal(g.scene.hides, hidesBefore + 1);
-  assert.equal(g.audio.angries, 1);
-  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.angry'));
-  assert.equal(g.offer, null);
-  assert.ok(Math.abs(g.spawnTimer - SPAWN_DELAY) < 1e-9);
-  stepSeconds(g, 1.5);
-  assert.equal(g.offer, null);
-  stepSeconds(g, 0.2);
-  assert.ok(g.offer);
-  assert.ok(last(g.scene.rings));
-});
-
-test('hitting a building registers one collision per 1.5 s cool-down and the car never penetrates the wall', () => {
-  const g = newSession(101);
-  Object.assign(g.car, { x: -35, z: -45, heading: Math.PI / 2, vx: 0, vz: 0, speed: 0, steer: 0 });
-  g.keys.add('KeyW');
-  stepSeconds(g, 1.5);
-  assert.equal(g.shift.collisions, 1, 'scraping the wall counts once');
-  assert.equal(g.shift.trip, null);
-  assert.equal(g.scene.shakes, 1);
-  assert.equal(g.audio.crashes, 1);
-  assert.ok(g.audio.lastCrash >= 0.45 && g.audio.lastCrash <= 1.4);
-  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.collision'));
-  assert.ok(g.collisionCd >= 0 && g.collisionCd <= COLLISION_COOLDOWN);
-  assert.equal(circleHitsBoxes(g.car, BOXES), false, 'car never penetrates the building');
-  g.keys.clear();
-  const at = { x: g.car.x, z: g.car.z };
-  stepSeconds(g, 0.5);
-  assert.equal(g.shift.collisions, 1);
-  assert.ok(Math.hypot(g.car.x - at.x, g.car.z - at.z) < 0.5);
-  assert.equal(circleHitsBoxes(g.car, BOXES), false);
-});
-
-test('running a red light registers a violation, toast and beep', () => {
-  const g = newSession(101);
-  const calls = [];
-  g.scene.signalViolationAt = (prev, cur, t) => {
-    calls.push({ prev, cur, t });
-    return g.scene.violation;
-  };
-  g.scene.violation = { dir: 'NS' };
-  g.keys.add('KeyW');
-  stepPlaying(g, DT);
-  assert.equal(g.shift.violations, 1);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(g.audio.beeps[0], [300, 0.2, 0.14]);
-  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.redLight'));
-  assert.ok(calls[0].t > 0);
-  g.scene.violation = null;
-  stepPlaying(g, DT);
-  assert.equal(g.shift.violations, 1);
-  assert.equal(g.audio.beeps.length, 1);
-});
-
-test('countdown beeps once per second in the last 10 seconds of the shift', () => {
-  const g = newSession(101);
-  g.shift.timeLeft = 10;
-  stepSeconds(g, 3.05);
-  assert.deepEqual(g.audio.countdowns, [false, false, false, false]);
-  assert.ok(g.shift.timeLeft > 6.9 && g.shift.timeLeft < 7);
-  assert.equal(g.shift.ended, false);
-});
-
-test('finishShift submits the score, saves coins/best, persists and returns the scene to the showroom', () => {
-  resetMemoryStore();
-  clearBoard();
-  const g = newSession(101);
-  g.scene.setMode('play');
-  const trip = boardNow(g);
-  placeCar(g, trip.dest.x, trip.dest.z);
-  stepPlaying(g, DT);
-  g.scene.setMode('play');
-  g.shift.money = 250;
-  g.shift.fares = 220;
-  g.shift.tips = 40;
-  g.shift.damages = 10;
-  g.shift.collisions = 2;
-  g.shift.maxCombo = 1.3;
-  g.shift.deliveries = 4;
-  const hidesBefore = g.scene.hides;
-  const summary = finishShift(g);
-  assert.equal(summary.total, 250);
-  assert.equal(summary.coins, 25);
-  assert.equal(summary.deliveries, 4);
-  assert.equal(summary.maxCombo, 1.3);
-  assert.equal(g.summary, summary);
-  assert.equal(g.result.rank, 1);
-  assert.equal(g.result.isRecord, true);
-  assert.equal(g.result.best, 250);
-  assert.equal(g.result.entry.total, 250);
-  const saved = loadSave();
-  assert.equal(saved.coins, 25);
-  assert.equal(saved.best, 250);
-  assert.equal(JSON.parse(readStore(SAVE_KEY)).coins, 25);
-  const board = loadBoard('taxi');
-  assert.equal(board.length, 1);
-  assert.equal(board[0].total, 250);
-  assert.equal(board[0].daily, false);
-  assert.equal(g.scene.mode, 'showroom');
-  assert.equal(g.scene.hides, hidesBefore + 1);
-  assert.deepEqual(last(g.scene.rings), null);
-  assert.equal(last(g.scene.arrows), null);
-  assert.equal(g.mapVisible, false);
-  assert.equal(g.offer, null);
-  assert.equal(g.nav, null);
-  assert.deepEqual(g.input, { gas: 0, brake: 0, steer: 0, handbrake: false, nitro: false });
-  assert.deepEqual(last(g.audio.engines), { speed: 0, throttle: 0, boost: false, active: false });
-  assert.equal(last(g.audio.skids), 0);
-  assert.equal(last(g.audio.countdowns), true);
-  assert.equal(g.toasts.length, 0);
-  assert.equal(g.keys.size, 0);
-
-  // A worse second shift adds coins but keeps the best score and is ranked second.
-  const g2 = newSession(202);
-  g2.save = saved;
-  g2.shift.money = 60;
-  finishShift(g2);
-  const saved2 = loadSave();
-  assert.equal(saved2.coins, 31);
-  assert.equal(saved2.best, 250);
-  assert.equal(g2.result.rank, 2);
-  assert.equal(g2.result.isRecord, false);
-  assert.equal(g2.result.best, 250);
-  assert.equal(g2.result.prevBest, 250);
-
-  // Daily shifts are recorded on the daily board under the shift date.
-  const g3 = newSession(303, { daily: true, now: new Date(2026, 0, 15) });
-  g3.shift.money = 100;
-  finishShift(g3);
-  const board3 = loadBoard('taxi');
-  const daily = board3.filter((e) => e.daily);
-  assert.equal(daily.length, 1);
-  assert.equal(daily[0].day, '2026-01-15');
-  assert.equal(g3.result.dailyRank, 1);
-  assert.equal(g3.result.dailyBest, 100);
-  assert.equal(g3.result.dailyRecord, true);
-  assert.equal(g3.dateKey, '2026-01-15');
-  resetMemoryStore();
-  clearBoard();
-});
-
-test('makeHud, makeMapState, toasts and completeTripNow expose consistent snapshots', () => {
-  const g = newSession(101);
-  const t = makeT('en');
-  const hud = makeHud(g, t, 'en');
-  assert.equal(hud.timeLeft, 180);
-  assert.equal(hud.money, 0);
-  assert.equal(hud.speedKmh, 0);
-  assert.equal(hud.nitroLeft, g.nitroCap);
-  assert.equal(hud.nitroCap, g.nitroCap);
-  assert.equal(hud.trip, null);
-  assert.ok(hud.offer);
-  assert.equal(hud.offer.fare, Math.round(g.offer.fare));
-  assert.equal(hud.offer.holding, 0);
-  assert.equal(hud.offer.holdTime, 0.6);
-  assert.equal(hud.offer.dist, Math.round(g.nav.total));
-  assert.equal(hud.offer.name, translate('en', g.offer.nameKey));
-  assert.equal(hud.toasts.length, 0);
-  const map = makeMapState(g);
-  assert.equal(map.car.x, g.car.x);
-  assert.equal(map.car.z, g.car.z);
-  assert.equal(map.car.heading, g.car.heading);
-  assert.deepEqual(map.pickup, { x: g.offer.pickup.x, z: g.offer.pickup.z, color: ringColor(g.offer.category) });
-  assert.deepEqual(map.dest, { x: g.offer.dest.x, z: g.offer.dest.z });
-  assert.ok(map.route.length > 1);
-
-  pushToast(g, 'taxi.toast.delivered', { n: 1234, x: 1.5 }, 'good');
-  g.clock = 1;
-  const hud2 = makeHud(g, makeT('de'), 'de');
-  assert.equal(hud2.toasts.length, 1);
-  assert.equal(hud2.toasts[0].kind, 'good');
-  assert.ok(hud2.toasts[0].text.includes(formatNum(1234, 'de')));
-  g.clock = 10;
-  pruneToasts(g);
-  assert.equal(g.toasts.length, 0);
-  assert.deepEqual(fmtVars({ n: 5, x: 1.5 }, 'en'), { n: '5', x: '1.5' });
-  assert.equal(fmtVars(null), null);
-
-  assert.equal(completeTripNow(g), null, 'no trip to complete');
-  const trip = boardNow(g);
-  const pay = completeTripNow(g);
-  assert.ok(pay && pay.total >= 20);
-  assert.equal(g.shift.deliveries, 1);
-  assert.equal(g.shift.trip, null);
-  assert.ok(last(g.scene.cheers));
-  assert.deepEqual(last(g.scene.cheers).pos, trip.dest);
-  assert.ok(g.spawnTimer > 0);
-  assert.equal(last(g.scene.arrows), null);
-  assert.equal(g.nav, null);
-  assert.ok(g.toasts.length >= 3, 'completeTripNow still announces the delivery');
-});
-
-// ---------------------------------------------------------------------------
-// 6. Input: keyboard, gamepad, phone pad, tilt, smoothing
 // ---------------------------------------------------------------------------
 test('keyboard mapping reads WASD/arrows, Space handbrake and Shift nitro', () => {
   assert.deepEqual(readKeyboardKeys(() => false), { gas: 0, brake: 0, steer: 0, handbrake: false, nitro: false });
@@ -1849,8 +1256,6 @@ test('buildBoxes wraps every solid tile as an AABB centred on the tile and skips
 });
 
 test('manual constants and upgrade tables match the build manual', () => {
-  assert.equal(COLLISION_PENALTY, 5);
-  assert.equal(SIGNAL_PENALTY, 10);
   assert.deepEqual(UPGRADE_KEYS, ['engine', 'brakes', 'handling', 'nitro']);
   assert.deepEqual(UPGRADES.engine.costs, [200, 350, 500, 700, 950]);
   assert.deepEqual(UPGRADES.brakes.costs, [150, 250, 350, 450, 600]);
@@ -1864,65 +1269,6 @@ test('manual constants and upgrade tables match the build manual', () => {
     assert.equal(UPGRADES[k].costs.length, UPGRADES[k].levels, `${k} has one price per level`);
     assert.ok(UPGRADES[k].effect.length > 0);
   }
-});
-
-test('addOffer spawns a valid offer, honours defer and replaces the previous offer', () => {
-  const g = createGame({ seed: 7, rng: mulberry32(7) });
-  g.scene = makeScene();
-  g.audio = makeAudio();
-  g.offer = { stale: true };
-  const none = addOffer(g, { defer: true });
-  assert.equal(none, null);
-  assert.equal(g.offer, null);
-  assert.equal(g.spawnTimer, SPAWN_DELAY);
-  assert.equal(g.route, null);
-  assert.equal(g.nav, null);
-  assert.equal(g.scene.waits.length, 0, 'a deferred offer does not spawn a passenger yet');
-  const offer = addOffer(g);
-  assert.equal(g.offer, offer);
-  assert.equal(g.spawnTimer, 0);
-  assert.ok(offer.pathMeters >= PICKUP_MIN_DIST, `pickup at least ${PICKUP_MIN_DIST} m away, got ${offer.pathMeters}`);
-  assert.equal(offer.fare, computeFare(offer.pathMeters));
-  assert.equal(offer.par, computePar(offer.pathMeters));
-  assert.ok(offer.fare >= 20 && offer.fare % 5 === 0);
-  assert.ok(offer.dest.r >= 0 && offer.dest.r < GRID && offer.dest.c >= 0 && offer.dest.c < GRID);
-  assert.ok(offer.destKey && offer.destI18nKey.includes(offer.destKey));
-  assert.ok(offer.streetKey && STREET_KEYS.includes(offer.streetKey));
-  assert.ok(offer.nameKey.startsWith('taxi.passengers.names.'));
-  assert.ok(Number.isFinite(offer.pickup.x) && Number.isFinite(offer.pickup.z));
-  assert.ok(offer.pathPts.length >= 2);
-  assert.equal(g.scene.waits.length, 1);
-  assert.equal(g.scene.waits[0].index, offer.passengerIndex);
-  assert.deepEqual(g.scene.waits[0].pos, offer.pickup);
-  assert.equal(g.scene.rings.length, 1);
-  assert.deepEqual(g.scene.rings[0], {
-    x: offer.pickup.x, z: offer.pickup.z, color: ringColor(offer.category), category: offer.category,
-  });
-  assert.ok(Array.isArray(g.route) && g.route.length >= 2, 'pickup route computed');
-  assert.ok(g.nav && g.nav.target && Number.isFinite(g.nav.total) && g.nav.total > 0);
-  // calling addOffer again replaces the offer and resets the cached route
-  const second = addOffer(g);
-  assert.notEqual(second, offer);
-  assert.equal(g.offer, second);
-  assert.equal(g.scene.waits.length, 2);
-  assert.equal(g.scene.rings.length, 2);
-});
-
-test('refreshNav follows the active route and clears when there is nothing to navigate to', () => {
-  const g = newSession(103);
-  const nav = refreshNav(g);
-  assert.ok(nav && nav.target && Number.isFinite(nav.total) && nav.total > 0);
-  assert.equal(g.nav, nav);
-  assert.ok(Array.isArray(nav.remaining) && nav.remaining.length >= 2);
-  assert.ok(g.nav.target.x === g.offer.pickup.x && g.nav.target.z === g.offer.pickup.z || Number.isFinite(g.nav.target.x));
-  boardNow(g);
-  const tripNav = refreshNav(g);
-  assert.ok(g.tripRoute && g.tripRoute.length >= 2);
-  assert.ok(tripNav && tripNav.target && Number.isFinite(tripNav.total) && tripNav.total > 0);
-  assert.equal(g.nav, tripNav);
-  const idle = createGame({ seed: 104, rng: mulberry32(104) });
-  assert.equal(refreshNav(idle), null);
-  assert.equal(idle.nav, null);
 });
 
 test('pushToast defaults to TOAST_TTL, keeps custom TTLs and pruneToasts drops expired ones', () => {
@@ -2045,15 +1391,15 @@ test('touch controls keep 70 px targets and 10 px gaps and capture pointers', ()
 
 test('HUD and screens expose the hooks the UI tests rely on', () => {
   const hud = readText('src/components/TaxiHud.jsx');
-  for (const hook of ['pause', 'camera', 'horn', 'map', 'clock', 'money', 'speed']) {
+  for (const hook of ['pause', 'camera', 'horn', 'map', 'today', 'wallet', 'speed', 'limit', 'fuel', 'meter', 'tow']) {
     assert.ok(hud.includes(`data-hud="${hook}"`), `HUD hook ${hook}`);
   }
   assert.match(hud, /hud-map-canvas \$\{hidden \? 'is-hidden' : ''\}/);
   const screens = readText('src/components/TaxiScreens.jsx');
-  for (const m of ['start', 'daily', 'garage', 'leaderboard', 'settings']) {
+  for (const m of ['start', 'garage', 'settings']) {
     assert.ok(screens.includes(`data-menu="${m}"`), `menu button ${m}`);
   }
-  for (const marker of ['data-upgrade={kind}', 'data-paint={p.key}', 'data-control={mode}', 'data-pause="resume"', 'data-result="total"', 'data-results="again"']) {
+  for (const marker of ['data-upgrade={kind}', 'data-paint={p.key}', 'data-control={mode}', 'data-pause="resume"', 'data-result="total"', 'data-results="again"', 'data-city={c.id}']) {
     assert.ok(screens.includes(marker), `screen hook ${marker}`);
   }
   assert.match(screens, /data-pause="resume"[^>]*autoFocus/, 'pause dialog focuses Resume');
@@ -2247,79 +1593,31 @@ test('Blender CLI scripts follow the manual contract and print RESULT PASS', () 
 // ---------------------------------------------------------------------------
 // Review fixes: fair traffic collisions, slow drop-off, waiting-passenger patience
 // ---------------------------------------------------------------------------
-test('drop-off needs the taxi to slow down below DROPOFF_MAX_SPEED and warns once per trip', () => {
-  const g = newSession(101);
-  const trip = boardNow(g);
-  placeCar(g, trip.dest.x, trip.dest.z);
-  g.car.vx = DROPOFF_MAX_SPEED + 4;
-  stepPlaying(g, DT);
-  assert.ok(g.shift.trip, 'driving through the ring does not deliver');
-  assert.equal(g.toasts.filter((x) => x.key === 'taxi.toast.slowDown').length, 1);
-  placeCar(g, trip.dest.x, trip.dest.z);
-  g.car.vx = DROPOFF_MAX_SPEED + 4;
-  stepPlaying(g, DT);
-  assert.equal(g.toasts.filter((x) => x.key === 'taxi.toast.slowDown').length, 1, 'warning is not spammed');
-  placeCar(g, trip.dest.x, trip.dest.z);
-  stepPlaying(g, DT);
-  assert.equal(g.shift.trip, null);
-  assert.equal(g.shift.deliveries, 1);
-});
-
-test('a waiting passenger gives up after WAIT_PATIENCE seconds and a new one spawns', () => {
-  const g = newSession(101);
-  const first = g.offer;
-  assert.equal(makeHud(g, makeT('en'), 'en').offer.patience, 1);
-  first.waited = WAIT_PATIENCE * 0.5;
-  assert.ok(Math.abs(makeHud(g, makeT('en'), 'en').offer.patience - 0.5) < 1e-9);
-  const hidesBefore = g.scene.hides;
-  first.waited = WAIT_PATIENCE - DT / 2;
-  stepPlaying(g, DT);
-  assert.equal(g.offer, null);
-  assert.equal(g.scene.hides, hidesBefore + 1);
-  assert.equal(g.shift.missed, 1);
-  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.gaveUp'));
-  assert.ok(Math.abs(g.spawnTimer - SPAWN_DELAY) < 1e-9);
-  stepSeconds(g, SPAWN_DELAY + 0.1);
-  assert.ok(g.offer, 'next passenger appears');
-  assert.ok(g.offer.waited < 0.5, 'the new passenger starts with full patience');
-});
-
-test('a passenger already boarding never gives up', () => {
-  const g = newSession(101);
-  const offer = g.offer;
-  placeCar(g, offer.pickup.x, offer.pickup.z);
-  stepPlaying(g, DT);
-  assert.ok(g.holdActive);
-  offer.waited = WAIT_PATIENCE + 5;
-  stepSeconds(g, 0.7);
-  assert.ok(g.shift.trip, 'boarding finishes');
-  assert.equal(g.shift.missed, 0);
-});
-
-test('traffic that rams the taxi is not the player\'s fault: no penalty, but still feedback', () => {
-  const g = newSession(101);
-  const away = safeRoadPoint(g, [g.offer.pickup], 12);
-  placeCar(g, away.x, away.z);
-  g.scene.traffic = { nx: 1, nz: 0, overlap: 0.2, atFault: false };
-  stepPlaying(g, DT);
-  assert.equal(g.shift.collisions, 0);
-  assert.ok(!g.toasts.some((x) => x.key === 'taxi.toast.collision'));
-  assert.ok(g.toasts.some((x) => x.key === 'taxi.toast.notYourFault'));
-  assert.equal(g.audio.crashes, 1);
-  assert.equal(g.scene.shakes, 1);
-
-  const h = newSession(101);
-  placeCar(h, away.x, away.z);
-  h.scene.traffic = { nx: 1, nz: 0, overlap: 0.2, atFault: true };
-  stepPlaying(h, DT);
-  assert.equal(h.shift.collisions, 1, 'player-caused traffic crash is penalised');
-  assert.ok(h.toasts.some((x) => x.key === 'taxi.toast.collision'));
-});
-
 test('new toast keys exist in every language', () => {
   for (const lang of LANGS) {
     for (const key of ['slowDown', 'gaveUp', 'notYourFault']) {
       assert.equal(typeof DICT[lang].taxi.toast[key], 'string', `${lang}: taxi.toast.${key}`);
     }
   }
+});
+
+test('camera occlusion: segment/box entry and clearance along the car->camera line', () => {
+  const box = { minX: 2, maxX: 4, minZ: -1, maxZ: 1 };
+  assert.ok(Math.abs(segmentBoxEntry(0, 0, 10, 0, box) - 0.2) < 1e-9, 'enters at x=2 of 10');
+  assert.equal(segmentBoxEntry(0, 0, 10, 0, box, 1), 0.1, 'padding grows the box');
+  assert.equal(segmentBoxEntry(0, 5, 10, 5, box), null, 'passes beside the box');
+  assert.equal(segmentBoxEntry(0, 0, 1, 0, box), null, 'stops before the box');
+  assert.equal(segmentBoxEntry(3, 0, 10, 0, box), 0, 'starts inside');
+  assert.equal(segmentBoxEntry(3, 3, 3, 3, box), null, 'degenerate segment outside');
+  assert.equal(cameraClearance(0, 0, 10, 0, []), 1);
+  const near = { minX: 1, maxX: 1.5, minZ: -1, maxZ: 1 };
+  assert.ok(Math.abs(cameraClearance(0, 0, 10, 0, [box, near]) - 0.1) < 1e-9, 'nearest box wins');
+  // A real chase-camera case: the taxi faces a city building; the camera behind it must not end inside a box.
+  const b = BOXES.find((x) => x.kind === 'building');
+  const cx = (b.minX + b.maxX) / 2;
+  const car = { x: cx, z: b.maxZ + 3 };
+  const cam = { x: cx, z: b.maxZ - 4 };
+  const t = cameraClearance(car.x, car.z, cam.x, cam.z, BOXES, 0.3);
+  const camZ = car.z + (cam.z - car.z) * t;
+  assert.ok(camZ >= b.maxZ + 0.3 - 1e-9, 'pulled camera stays outside the building');
 });
