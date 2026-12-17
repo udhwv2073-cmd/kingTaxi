@@ -19,7 +19,40 @@ export const PASSENGER_MODELS = ['passenger_a', 'passenger_b', 'passenger_c', 'p
 export function modelUrl(name, base) {
   const root = base != null ? base : (import.meta.env && import.meta.env.BASE_URL) || '/';
   const prefix = root.endsWith('/') ? root : `${root}/`;
-  return `${prefix}models/taxi/${name}.glb`;
+  // the artifact build ships the same models as embedded glTF JSON (hosts that do not serve .glb)
+  const ext = (import.meta.env && import.meta.env.VITE_MODEL_EXT) || 'glb';
+  return `${prefix}models/taxi/${name}.${ext}`;
+}
+
+// glTF JSON with its one buffer embedded as a base64 data: URI -> GLB bytes. Parsing the GLB needs no fetch of
+// a data: URL, which strict content security policies (claude.ai artifacts) refuse.
+export function gltfJsonToGlb(json) {
+  const gltf = { ...json, buffers: (json.buffers || []).map((b) => ({ ...b })) };
+  let bin = new Uint8Array(0);
+  const buf = gltf.buffers[0];
+  if (buf && typeof buf.uri === 'string' && buf.uri.startsWith('data:')) {
+    const b64 = buf.uri.slice(buf.uri.indexOf(',') + 1);
+    const raw = typeof atob === 'function' ? atob(b64) : Buffer.from(b64, 'base64').toString('binary');
+    bin = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bin[i] = raw.charCodeAt(i);
+    delete buf.uri;
+    buf.byteLength = bin.length;
+  }
+  const enc = new TextEncoder().encode(JSON.stringify(gltf));
+  const jsonLen = (enc.length + 3) & ~3;
+  const binLen = (bin.length + 3) & ~3;
+  const total = 12 + 8 + jsonLen + (bin.length ? 8 + binLen : 0);
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x46546c67, true); dv.setUint32(4, 2, true); dv.setUint32(8, total, true);
+  dv.setUint32(12, jsonLen, true); dv.setUint32(16, 0x4e4f534a, true);
+  out.fill(0x20, 20, 20 + jsonLen); out.set(enc, 20);
+  if (bin.length) {
+    const o = 20 + jsonLen;
+    dv.setUint32(o, binLen, true); dv.setUint32(o + 4, 0x004e4942, true);
+    out.set(bin, o + 8);
+  }
+  return out.buffer;
 }
 
 // A flaky mobile connection should not kill the whole boot: try each GLB up to `attempts` times.
@@ -27,6 +60,11 @@ export async function loadWithRetry(loader, url, attempts = 3, delayMs = 400) {
   let lastErr = null;
   for (let i = 0; i < attempts; i++) {
     try {
+      if (url.endsWith('.json')) {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+        return await loader.parseAsync(gltfJsonToGlb(await res.json()), '');
+      }
       return await loader.loadAsync(url);
     } catch (err) {
       lastErr = err;
