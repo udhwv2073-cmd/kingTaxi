@@ -616,128 +616,6 @@ def block_sidewalk():
 
 
 # --------------------------------------------------------------------------- #
-#  buildings (3-8 floors, ground-floor shops, 8x8-ish footprint)
-# --------------------------------------------------------------------------- #
-WIN_GLASS = lambda: mat("win_glass", 0x1E3A5F, rough=0.18)
-WIN_LIT = lambda: mat("win_lit", 0xFFD98A, rough=0.4, emit=0.35)
-SHOP_GLASS = lambda: mat("shop_glass", 0x18283A, rough=0.12)
-
-
-def building(name, floors, w, d, wall_hex, accent_hex, seed=1, balconies=True, roof_sign=None):
-    rng = random.Random(seed)
-    wall = mat(name + "_wall", wall_hex, rough=0.85)
-    trim = mat(name + "_trim", 0xF2EDE3, rough=0.8)
-    accent = mat(name + "_accent", accent_hex, rough=0.7)
-    stone = mat("plinth_stone", 0x8E8A82, rough=0.9)
-    dark = mat("trim", 0x2B2F36)
-    glass, lit, shop = WIN_GLASS(), WIN_LIT(), SHOP_GLASS()
-    roof_mat = mat("roof_tar", 0x4A4D52, rough=0.95)
-    parts = []
-
-    base_z = 0.35
-    fh = 3.0
-    h = floors * fh
-    top_z = base_z + h
-    # plinth + shell
-    parts.append(box("plinth", (0, 0, base_z / 2), (w + 0.5, d + 0.5, base_z), stone))
-    parts.append(box("shell", (0, 0, base_z + h / 2), (w, d, h), wall))
-
-    # ground-floor shop fronts on all four faces
-    gh = 2.45
-    gz = base_z + gh / 2 + 0.25
-    # front (-Y) big storefront + awning + sign band
-    fw = w * 0.76
-    parts.append(box("shop_front", (0, -d / 2 - 0.04, gz), (fw, 0.10, gh), shop))
-    for sx in (-1, 0, 1):
-        parts.append(box("shop_mullion", (sx * fw / 3, -d / 2 - 0.10, gz), (0.10, 0.08, gh), dark))
-    parts.append(box("shop_sill", (0, -d / 2 - 0.10, base_z + 0.25), (fw + 0.3, 0.22, 0.28), trim))
-    parts.append(box("awning", (0, -d / 2 - 0.52, base_z + 2.48), (w * 0.86, 1.0, 0.12), accent, top=(0.94, 0.7), top_shift=0.0))
-    parts.append(box("awning_lip", (0, -d / 2 - 1.0, base_z + 2.40), (w * 0.86, 0.08, 0.30), accent))
-    parts.append(box("sign_band", (0, -d / 2 - 0.10, base_z + 2.96), (w * 0.6, 0.10, 0.36), trim))
-    # awning stripes
-    for k in range(5):
-        sx = (-0.32 + k * 0.16) * w
-        parts.append(box("awn_stripe", (sx, -d / 2 - 0.53, base_z + 2.505), (0.12, 0.92, 0.08), trim, top=(1, 0.7)))
-
-    # other ground faces: storefront glass panels
-    for s in (-1, 1):
-        parts.append(box("shop_side", (s * (w / 2 + 0.04), 0, gz), (0.10, d * 0.62, gh), shop))
-        parts.append(box("shop_back", (0, d / 2 + 0.04, gz), (fw, 0.10, gh), shop))
-        for sy in (-1, 1):
-            parts.append(box("mull_s", (s * (w / 2 + 0.10), sy * d * 0.15, gz), (0.08, 0.10, gh), dark))
-            parts.append(box("shop_back_mull", (sy * fw * 0.25, d / 2 + 0.10, gz), (0.10, 0.08, gh), dark))
-    parts.append(box("shop_back_door", (d * 0.18, d / 2 + 0.09, base_z + 1.2), (0.95, 0.10, 2.3), dark))
-
-    # upper floor windows
-    ww, wh = 0.95, 1.35
-    for f in range(1, floors):
-        wz = base_z + f * fh + 1.55
-        # front & back
-        n = 3 if w < 8.6 else 4
-        for face_y, fy in ((-1, -d / 2), (1, d / 2)):
-            for k in range(n):
-                x = (-(n - 1) / 2 + k) * (w * 0.82 / n)
-                m = lit if rng.random() < 0.22 else glass
-                parts.append(box("win", (x, fy + face_y * 0.03, wz), (ww * 0.86, 0.07, wh), m))
-                if f <= 3:
-                    parts.append(box("win_sill", (x, fy + face_y * 0.09, wz - wh / 2 - 0.05), (ww, 0.22, 0.10), trim))
-        # left & right
-        n = 3 if d < 8.6 else 4
-        for face_x, fx in ((-1, -w / 2), (1, w / 2)):
-            for k in range(n):
-                y = (-(n - 1) / 2 + k) * (d * 0.80 / n)
-                m = lit if rng.random() < 0.22 else glass
-                parts.append(box("win", (fx + face_x * 0.03, y, wz), (0.07, ww * 0.86, wh), m))
-                if f <= 3:
-                    parts.append(box("win_sill", (fx + face_x * 0.09, y, wz - wh / 2 - 0.05), (0.22, ww, 0.10), trim))
-        # floor string course
-        parts.append(box("course", (0, 0, base_z + f * fh), (w + 0.14, d + 0.14, 0.12), trim))
-        if balconies and f % 2 == 1:
-            for k in (-1, 1):
-                bx = k * w * 0.22
-                parts.append(box("balcony", (bx, -d / 2 - 0.5, base_z + f * fh + 0.35), (w * 0.30, 0.95, 0.12), trim))
-                parts.append(box("balcony_rail", (bx, -d / 2 - 0.95, base_z + f * fh + 0.82), (w * 0.30, 0.07, 0.82), accent))
-    # corner quoins
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            parts.append(box("quoin", (sx * (w / 2 - 0.1), sy * (d / 2 - 0.1), base_z + h / 2), (0.32, 0.32, h), trim))
-
-    # roof: slab, parapet, AC units, water tank, (optional) billboard
-    parts.append(box("roof_slab", (0, 0, top_z + 0.10), (w * 0.96, d * 0.96, 0.20), roof_mat))
-    for s in (-1, 1):
-        parts.append(box("parapet_x", (0, s * (d / 2 - 0.14), top_z + 0.36), (w, 0.28, 0.52), trim))
-        parts.append(box("parapet_y", (s * (w / 2 - 0.14), 0, top_z + 0.36), (0.28, d - 0.56, 0.52), trim))
-    # AC units
-    for k in range(2):
-        ax = (rng.random() - 0.5) * w * 0.45
-        ay = (rng.random() - 0.5) * d * 0.45
-        parts.append(box("ac", (ax, ay, top_z + 0.52), (1.25, 0.95, 0.64), mat("ac_unit", 0xB9BEC4, rough=0.6, metal=0.2)))
-        parts.append(cyl("ac_fan", (ax, ay, top_z + 0.85), 0.32, 0.05, dark, n=10))
-    # water tank on legs
-    tx, ty = w * 0.24 * rng.choice((-1, 1)), d * 0.22 * rng.choice((-1, 1))
-    for lx in (-0.45, 0.45):
-        parts.append(box("tank_leg", (tx + lx, ty, top_z + 0.55), (0.10, 0.10, 0.9), dark))
-    parts.append(cyl("water_tank", (tx, ty, top_z + 1.55), 0.62, 1.25, mat("tank", 0xD8D2C4, rough=0.7, metal=0.1), n=12))
-    parts.append(dome("tank_cap", (tx, ty, top_z + 2.175), 0.66, 0.66, 0.28, mat("tank", 0xD8D2C4, rough=0.7, metal=0.1), n=12, rings=2))
-
-    if roof_sign:
-        sx, sz = 0.0, top_z + 1.25
-        parts.append(box("bill_board", (sx, -d / 2 + 0.6, sz), (w * 0.78, 0.18, 1.5), accent))
-        for lx in (-w * 0.32, w * 0.32):
-            parts.append(box("bill_leg", (lx, -d / 2 + 0.65, top_z + 0.45), (0.14, 0.14, 0.9), dark))
-        parts.append(box("bill_trim", (sx, -d / 2 + 0.5, sz), (w * 0.84, 0.10, 1.64), trim))
-    return join(name, parts)
-
-
-def building_a(): return building("building_a", 4, 8.2, 8.2, 0xD9C7A7, 0xC0392B, seed=11)
-def building_b(): return building("building_b", 6, 8.4, 8.4, 0xB86A4B, 0x1F7A8C, seed=22)
-def building_c(): return building("building_c", 3, 8.6, 8.0, 0x9FB3C8, 0xE0A100, seed=33)
-def building_d(): return building("building_d", 5, 8.0, 8.6, 0xE3D5B8, 0x4E7B4A, seed=44, roof_sign="SHOP")
-def building_e(): return building("building_e", 8, 8.2, 8.2, 0x6F7D8C, 0xE07A2F, seed=55)
-def building_f(): return building("building_f", 3, 8.8, 8.2, 0xC98B6B, 0x7B3FA0, seed=66, balconies=True)
-
-
-# --------------------------------------------------------------------------- #
 #  landmarks (fill one 10 x 10 tile each)
 # --------------------------------------------------------------------------- #
 def rbox(name, loc, dims, rot_z, material, top=(1.0, 1.0), top_shift=0.0):
@@ -1837,6 +1715,10 @@ def passenger_f():
 # --------------------------------------------------------------------------- #
 #  build registry + entry point
 # --------------------------------------------------------------------------- #
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import building_kit  # noqa: E402  (needs mat/join/mesh_obj defined above)
+
 BUILD = {
     "taxi": lambda: car("taxi", 0xF6C21B), "taxi_lod1": taxi_lod1,
     "car_sedan": lambda: car("sedan", 0x3B82F6), "car_hatch": lambda: car("hatch", 0xEF4444),
@@ -1845,8 +1727,7 @@ BUILD = {
     "road_straight": lambda: road_tile("straight"), "road_corner": lambda: road_tile("corner"),
     "road_t": lambda: road_tile("t"), "road_cross": lambda: road_tile("cross"),
     "block_sidewalk": block_sidewalk,
-    "building_a": building_a, "building_b": building_b, "building_c": building_c,
-    "building_d": building_d, "building_e": building_e, "building_f": building_f,
+    **{"building_" + chr(97 + i): (lambda k=chr(97 + i): getattr(building_kit, "building_" + k)()) for i in range(20)},
     "lm_hotel": lm_hotel, "lm_mall": lm_mall, "lm_station": lm_station,
     "lm_stadium": lm_stadium, "lm_palace": lm_palace, "lm_fountain": lm_fountain,
     "traffic_light": traffic_light, "street_lamp": street_lamp, "tree": tree, "tree_round": tree_round,

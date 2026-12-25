@@ -30,7 +30,7 @@ COVER = os.path.join(ROOT, "public", "games", "taxi.webp")
 MODELS = [
     "taxi", "taxi_lod1", "car_sedan", "car_hatch", "car_van", "car_pickup", "bus",
     "road_straight", "road_corner", "road_t", "road_cross", "block_sidewalk",
-    "building_a", "building_b", "building_c", "building_d", "building_e", "building_f",
+    "building_a", "building_b", "building_c", "building_d", "building_e", "building_f", "building_g", "building_h", "building_i", "building_j", "building_k", "building_l", "building_m", "building_n", "building_o", "building_p", "building_q", "building_r", "building_s", "building_t",
     "lm_hotel", "lm_mall", "lm_station", "lm_stadium", "lm_palace", "lm_fountain",
     "traffic_light", "street_lamp", "tree", "tree_round", "bench", "bus_stop",
     "taxi_stand", "cone", "barrier", "hydrant", "trash_bin", "mailbox",
@@ -57,7 +57,7 @@ LANDMARKS = {
     "L1": "lm_hotel", "L2": "lm_mall", "L3": "lm_station",
     "L4": "lm_stadium", "L5": "lm_palace", "L6": "lm_fountain",
 }
-BUILDINGS = ["building_a", "building_b", "building_c", "building_d", "building_e", "building_f"]
+BUILDINGS = ["building_a", "building_b", "building_c", "building_d", "building_e", "building_f", "building_g", "building_h", "building_i", "building_j", "building_k", "building_l", "building_m", "building_n", "building_o", "building_p", "building_q", "building_r", "building_s", "building_t"]
 
 # --------------------------------------------------------------------------- #
 #  scene helpers
