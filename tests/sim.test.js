@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   buildCity, decodeCityData, findRoute, collideCity, insideBuilding, circleHitsWalls, edgePoint,
   nearestEdge, speedLimitAt, signalViolation, signalAt, signalRadius, cameraPassed, choosePassengerOn,
-  nearestFuel, cityCameraClearance, pointInPolygon, CAR_RADIUS,
+  nearestFuel, cityCameraClearance, pointInPolygon, routeSeconds, CAR_RADIUS,
 } from '../src/game/roadNet.js';
 import { trainingCity, gridToCityData, TRAINING_ID } from '../src/game/gridCity.js';
 import { createTraffic, spawnTraffic, stepTraffic, collidePlayer } from '../src/game/trafficNet.js';
@@ -20,8 +20,8 @@ import {
   daySummary, addDayToCareer, defaultCareer, defaultSave, mergeSave, levelForSave, round2, EMPTY_TANK_POWER,
 } from '../src/game/taxiLogic.js';
 import { CITY_LIST, cityEntry, loadCity, clearCityCache } from '../src/game/cityCatalog.js';
-import { createGame, startDay, stepPlaying, SCRAPE_SPEED } from '../src/game/taxiSession.js';
-import { buildCityMeshes } from '../src/game/cityMesh.js';
+import { addOffer, createGame, startDay, stepPlaying, SCRAPE_SPEED } from '../src/game/taxiSession.js';
+import { buildCityMeshes, pickArchetype, BUILDING_ARCHETYPES } from '../src/game/cityMesh.js';
 import { bakeCity, largestScc, parseSpeed, onewayOf, buildingHeight, simplify } from '../tools/osm/bake-city.mjs';
 import { DICT, LANGS } from '../src/i18n/dict.js';
 
@@ -564,4 +564,56 @@ test('city meshes: every flat surface (roads, sidewalks, markings, roofs) faces 
   });
   for (const n of ['sidewalks', 'roads', 'markings', 'buildings']) assert.ok(names.has(n), `mesh ${n}`);
   dispose();
+});
+
+test('city meshes: walls face outwards, so houses are not seen inside out', () => {
+  const { group, dispose } = buildCityMeshes(tiny(), { lowPower: true });
+  const m = group.getObjectByName('facades');
+  const p = m.geometry.attributes.position.array;
+  assert.equal(p.length / 9, 8, 'four walls, two triangles each');
+  assert.equal(m.geometry.attributes.uv.count, p.length / 3, 'every vertex has a window coordinate');
+  for (let i = 0; i < p.length; i += 9) {
+    const ux = p[i + 3] - p[i], uy = p[i + 4] - p[i + 1], uz = p[i + 5] - p[i + 2];
+    const vx = p[i + 6] - p[i], vy = p[i + 7] - p[i + 1], vz = p[i + 8] - p[i + 2];
+    const nx = uy * vz - uz * vy, nz = ux * vy - uy * vx;
+    // the only house is centred on (-50, -50)
+    const cx = (p[i] + p[i + 3] + p[i + 6]) / 3 + 50, cz = (p[i + 2] + p[i + 5] + p[i + 8]) / 3 + 50;
+    assert.ok(nx * cx + nz * cz > 0, `wall triangle ${i / 9} faces inwards`);
+  }
+  dispose();
+});
+
+const realCity = (id) => loadCity(id, { fetchImpl: async (url) => ({ ok: true, json: async () => JSON.parse(fs.readFileSync(path.join(ROOT, 'public', url))) }) });
+
+test('building models are used in real cities, cover their footprint and face the street', async () => {
+  const city = await realCity('weimar');
+  let used = 0;
+  for (const b of city.buildings) {
+    const a = pickArchetype(b, city);
+    if (!a) continue;
+    used += 1;
+    const m = BUILDING_ARCHETYPES[a.name];
+    const c = Math.cos(a.ry), s = Math.sin(a.ry);
+    const xs = [], zs = [];
+    for (const lx of [-0.5, 0.5]) for (const lz of [-0.5, 0.5]) {
+      const x = lx * m.w * a.sx, z = lz * m.d * a.sz;
+      xs.push(a.x + x * c + z * s); zs.push(a.z - x * s + z * c);
+    }
+    const near = (u, v) => assert.ok(Math.abs(u - v) < 1.6, `building ${b.i} (${a.name}): ${u} vs ${v}`);
+    near(Math.min(...xs), b.minX); near(Math.max(...xs), b.maxX);
+    near(Math.min(...zs), b.minZ); near(Math.max(...zs), b.maxZ);
+    const road = nearestEdge(city, a.x, a.z, 45);
+    assert.ok(s * (road.x - a.x) + c * (road.z - a.z) >= -1e-6, `building ${b.i} turns its back to the street`);
+  }
+  assert.ok(used > 200, `only ${used} buildings use a model`);
+});
+
+test('a waiting passenger can always be reached, and driven, at the speed limit', async () => {
+  const g = createGame({ city: await realCity('weimar'), rng: mulberry32(5) });
+  startDay(g);
+  for (let i = 0; i < 40; i++) {
+    const o = addOffer(g);
+    assert.ok(o.patience > routeSeconds(g.city, g.route), `offer ${i}: ${o.patience}s is too short`);
+    assert.ok(o.par > routeSeconds(g.city, o.pathPts), `offer ${i}: par ${o.par}s is too short`);
+  }
 });

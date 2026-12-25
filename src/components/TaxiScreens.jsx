@@ -504,6 +504,9 @@ export function DaySummaryScreen({
     [t('taxi.sim.summary.km'), t('taxi.sim.summary.kmValue', { n: formatDec(summary.km, lang, 1) })],
     [t('taxi.sim.summary.rating'), summary.deliveries ? t('taxi.sim.summary.ratingValue', { n: formatDec(summary.rating, lang, 1) }) : '—'],
   ];
+  if (summary.collisions > 0) rows.push([t('taxi.sim.summary.collisions'), formatNum(summary.collisions, lang)]);
+  if (summary.violations > 0) rows.push([t('taxi.sim.summary.violations'), formatNum(summary.violations, lang)]);
+  if (summary.missed > 0) rows.push([t('taxi.sim.summary.missed'), formatNum(summary.missed, lang)]);
   if (summary.autobahnKm > 0) rows.push([t('taxi.sim.summary.autobahnKm'), t('taxi.sim.summary.kmValue', { n: formatDec(summary.autobahnKm, lang, 1) })]);
   if (summary.intercity > 0) rows.push([t('taxi.sim.summary.intercity'), formatNum(summary.intercity, lang)]);
 

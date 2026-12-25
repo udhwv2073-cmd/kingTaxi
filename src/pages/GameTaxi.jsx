@@ -2,7 +2,7 @@
 // Simulation rules live in taxiLogic.js / taxiCity.js / taxiSession.js; this component only wires UI, input and audio.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  buyPaint, buyUpgrade, carParams, nitroCapacity, refillNitro, NITRO_SECONDS,
+  buyPaint, buyUpgrade, nitroCapacity, refillNitro, NITRO_SECONDS,
 } from '../game/taxiLogic.js';
 import { loadCity } from '../game/cityCatalog.js';
 import { nextCamera } from '../game/taxiControls.js';
@@ -14,6 +14,7 @@ import { createTaxiScene } from '../game/taxi3d.js';
 import { createTaxiAudio } from '../game/taxiAudio.js';
 import {
   createGame, startDay, endDay, requestTow, setCity, stepPlaying, makeHud, makeMapState, resetInput, arriveCity,
+  roadParams,
 } from '../game/taxiSession.js';
 import { isRtl, makeT } from '../i18n/dict.js';
 import { loadSave, persistSave } from '../lib/save.js';
@@ -61,7 +62,7 @@ function applySavedToGame(g, saved) {
   g.autoGas = !!s.autoGas;
   g.tiltSens = Number.isFinite(+s.tiltSens) ? Math.max(0.5, Math.min(2, +s.tiltSens)) : 1;
   g.vibrateOn = s.vibrate !== false;
-  g.params = carParams(up);
+  g.params = roadParams(g); // keeps the motorway top speed when a setting changes on the Autobahn
   g.nitroCap = nitroCapacity(up) * NITRO_SECONDS;
   return g;
 }
@@ -148,6 +149,23 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     syncMusic();
     return clean;
   }, [getGame, syncMusic]);
+
+  // The session earns and spends on g.save while driving: bring wallet + fuel back to the page before the page
+  // changes the save, otherwise a stale copy would wipe the money earned since the day began.
+  const pullSave = useCallback(() => {
+    const g = getGame();
+    g.save = persistSave({ ...g.save, fuel: g.fuel });
+    saveRef.current = g.save;
+    setSave(g.save);
+  }, [getGame]);
+
+  // Leaving a running day for the menus still counts as finishing it (career, fuel, wallet).
+  const closeDay = useCallback(() => {
+    const g = getGame();
+    if (g.day.ended || !(g.day.elapsed > 0)) return;
+    endDay(g);
+    pullSave();
+  }, [getGame, pullSave]);
 
   const clearInputs = useCallback(() => {
     const g = gameRef.current;
@@ -260,13 +278,14 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
   const pause = useCallback(() => {
     if (screenRef.current !== 'playing') return;
     clearInputs();
+    pullSave();
     const audio = audioRef.current;
     if (audio) {
       audio.setEngine({ speed: 0, throttle: 0, boost: false, active: false });
       audio.setSkid(0);
     }
     goScreen('paused');
-  }, [clearInputs, goScreen]);
+  }, [clearInputs, goScreen, pullSave]);
 
   const resume = useCallback(() => {
     if (screenRef.current !== 'paused') return;
@@ -279,17 +298,15 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     goScreen('playing');
   }, [clearInputs, getGame, goScreen]);
 
-  const newShift = useCallback(() => {
-    startShift();
-  }, [startShift]);
-
   // Load a city (fetching its baked OpenStreetMap file once), switch the world to it and start driving.
   const pickCity = useCallback(async (id) => {
     const g = getGame();
+    const from = screenRef.current;
     setCityError(null);
     setCityLoading(id);
     try {
       const city = await loadCity(id, { base: import.meta.env.BASE_URL || '/' });
+      if (screenRef.current !== from) { setCityLoading(null); return; } // the player went back meanwhile
       setCity(g, city);
       setCityLoading(null);
       startShift();
@@ -300,12 +317,20 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     }
   }, [getGame, startShift]);
 
+  // A new day starts in a town: there are no passengers on the motorway.
+  const newShift = useCallback(() => {
+    const g = getGame();
+    if (g.city.kind === 'autobahn') pickCity(g.homeCity);
+    else startShift();
+  }, [getGame, pickCity, startShift]);
+
   const openCities = useCallback(() => {
+    closeDay();
     setCityError(null);
     const scene = sceneRef.current;
     if (scene) scene.setMode('showroom');
     goScreen('cities');
-  }, [goScreen]);
+  }, [closeDay, goScreen]);
 
   // Feierabend: end the working day and show the summary.
   const finishDay = useCallback(() => {
@@ -334,6 +359,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     const scene = sceneRef.current;
     const audio = audioRef.current;
     clearInputs();
+    closeDay();
     g.offer = null;
     g.route = null;
     g.routeTarget = null;
@@ -356,7 +382,7 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
       scene.setMode('showroom');
     }
     goScreen('menu');
-  }, [clearInputs, getGame, goScreen]);
+  }, [clearInputs, closeDay, getGame, goScreen]);
 
   const openGarage = useCallback((from = 'menu') => {
     originRef.current = from;
@@ -406,8 +432,6 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
     const res = buyUpgrade(saveRef.current, kind);
     if (!res.ok) return { ok: false, reason: res.reason, cost: res.cost };
     const clean = commitSave(res.save);
-    g.params = carParams(clean.upgrades);
-    g.nitroCap = nitroCapacity(clean.upgrades) * NITRO_SECONDS;
     if (kind === 'nitro') refillNitro(g.car, clean.upgrades);
     else g.car.nitroLeft = Math.min(g.car.nitroLeft, g.nitroCap);
     return { ok: true, cost: res.cost };
@@ -423,12 +447,13 @@ export default function GameTaxi({ lang = 'ar', onLang }) {
   }, [commitSave]);
 
   const cycleCamera = useCallback(() => {
+    pullSave();
     const cur = saveRef.current;
     const next = nextCamera(cur.settings.camera);
     const clean = commitSave({ ...cur, settings: { ...cur.settings, camera: next } });
     const scene = sceneRef.current;
     if (scene) scene.setCameraMode(clean.settings.camera);
-  }, [commitSave]);
+  }, [commitSave, pullSave]);
 
   const toggleMap = useCallback(() => {
     const g = getGame();

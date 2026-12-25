@@ -524,6 +524,17 @@ export function findRoute(city, from, to) {
   return best;
 }
 
+// Seconds needed to drive along `pts` at the speed limits (no stops).
+export function routeSeconds(city, pts) {
+  let t = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const near = nearestEdge(city, (a.x + b.x) / 2, (a.z + b.z) / 2, 14);
+    t += Math.hypot(b.x - a.x, b.z - a.z) / ((near ? city.edges[near.edge].speed : 30) / 3.6);
+  }
+  return t;
+}
+
 function dedupe(pts) {
   const out = [];
   for (const p of pts) {
@@ -742,8 +753,9 @@ function chooseStart(city, hint) {
   let best = null;
   for (const e of city.edges) {
     if (e.oneway || e.len < 30 || e.rank >= 8 || e.speed < 30 || e.cls === 'living_street') continue;
+    if (city.nodes[e.a].degree < 2 || city.nodes[e.b].degree < 2) continue; // not in a dead end
     const p = edgePoint(e, e.len / 2);
-    const d = Math.hypot(p.x - target.x, p.z - target.z) - e.rank * 4;
+    const d = Math.hypot(p.x - target.x, p.z - target.z) - e.rank * 25; // a main street a bit further away beats a side street
     if (!best || d < best.d) best = { e, p, d };
   }
   if (!best) {

@@ -4,10 +4,83 @@
 // meshes so even a big city centre costs only a few draw calls. Street furniture and traffic lights are
 // returned as placement lists; taxi3d.js instances them with the existing glTF models.
 import * as THREE from 'three';
-import { edgePoint, insideBuilding, laneOffset, signalAxis } from './roadNet.js';
+import { edgePoint, insideBuilding, laneOffset, nearestEdge, signalAxis } from './roadNet.js';
 
 export const ROAD_Y = 0.1;
 export const WALK_Y = 0.26;
+
+export const BUILDING_ARCHETYPES = {
+  building_a: { w: 8.84, d: 9.628, h: 17.96, body: 13.35 },
+  building_b: { w: 9.28, d: 9.768, h: 21.39, body: 16.7 },
+  building_c: { w: 9.28, d: 8.96, h: 14.89, body: 9.75 },
+  building_d: { w: 8.42, d: 9.817, h: 18.09, body: 13.5 },
+  building_e: { w: 8.96, d: 9.09, h: 15.65, body: 12.8 },
+  building_f: { w: 9.0, d: 8.4, h: 19.28, body: 16.8 },
+  building_g: { w: 9.3, d: 10.01, h: 15.09, body: 12.4 },
+  building_h: { w: 8.8, d: 9.91, h: 31.0, body: 24.5 },
+  building_i: { w: 12.18, d: 10.34, h: 9.84, body: 6.6 },
+  building_j: { w: 18.18, d: 9.56, h: 9.84, body: 6.8 },
+  building_k: { w: 22.44, d: 12.84, h: 21.34, body: 16.5 },
+  building_l: { w: 34.22, d: 12.17, h: 24.98, body: 22.4 },
+  building_m: { w: 20.22, d: 21.27, h: 51.0, body: 43.5 },
+  building_n: { w: 26.48, d: 18.48, h: 26.0, body: 19.2 },
+  building_o: { w: 28.7, d: 19.4, h: 11.7, body: 7.2 },
+  building_p: { w: 30.4, d: 16.486, h: 14.8, body: 10.5 },
+  building_q: { w: 16.112, d: 28.096, h: 31.6, body: 22.5 },
+  building_r: { w: 8.56, d: 12.64, h: 14.0, body: 6.2 },
+  building_s: { w: 26.4, d: 15.65, h: 26.3, body: 22.5 },
+  building_t: { w: 22.7, d: 11.102, h: 11.5, body: 7.8 },
+};
+
+const ARCH_LIST = Object.entries(BUILDING_ARCHETYPES).map(([name, a]) => ({ name, ...a }));
+
+// Rectangle around a footprint, aligned with its longest wall: centre, unit axes a/b and the sizes along them.
+function orientedBox(pts) {
+  let best = 0, ax = 1, az = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    const l = Math.hypot(q.x - p.x, q.z - p.z);
+    if (l > best) { best = l; ax = (q.x - p.x) / l; az = (q.z - p.z) / l; }
+  }
+  const bx = -az, bz = ax;
+  let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
+  for (const v of pts) {
+    const da = v.x * ax + v.z * az, db = v.x * bx + v.z * bz;
+    minA = Math.min(minA, da); maxA = Math.max(maxA, da);
+    minB = Math.min(minB, db); maxB = Math.max(maxB, db);
+  }
+  const ca = (minA + maxA) / 2, cb = (minB + maxB) / 2;
+  return { x: ax * ca + bx * cb, z: az * ca + bz * cb, a: { x: ax, z: az }, b: { x: bx, z: bz }, wA: maxA - minA, wB: maxB - minB };
+}
+
+// Blender model that fits a real footprint (placement with per-axis scale), or null to extrude the plain shape.
+export function pickArchetype(b, city) {
+  if (b.kind !== 'building') return null;
+  const box = orientedBox(b.pts);
+  // the model fills its whole rectangle: every corner must be a real one, or it would stick out over the pavement
+  for (const i of [-0.5, 0.5]) for (const j of [-0.5, 0.5]) {
+    const x = box.x + box.a.x * box.wA * i + box.b.x * box.wB * j, z = box.z + box.a.z * box.wA * i + box.b.z * box.wB * j;
+    if (!b.pts.some((p) => Math.hypot(p.x - x, p.z - z) < 1.2)) return null;
+  }
+  const road = nearestEdge(city, box.x, box.z, 45);
+  if (!road) return null; // back yards are never seen up close
+  let best = null;
+  for (const m of ARCH_LIST) {
+    const sy = b.h / m.body;
+    if (sy < 0.55 || sy > 1.8) continue;
+    for (const swap of [false, true]) { // model width along axis a, or (swapped) along axis b
+      const sx = (swap ? box.wB : box.wA) / m.w, sz = (swap ? box.wA : box.wB) / m.d;
+      if (Math.min(sx, sz) < 0.72 || Math.max(sx, sz) > 1.55) continue;
+      const score = Math.abs(sx - 1) + Math.abs(sz - 1) + Math.abs(sy - 1) * 0.8;
+      if (score <= 1.25 && (!best || score < best.score)) best = { name: m.name, swap, sx, sy, sz, score };
+    }
+  }
+  if (!best) return null;
+  // the model's front is +Z: turn it to the street
+  const front = best.swap ? box.a : box.b;
+  const side = front.x * (road.x - box.x) + front.z * (road.z - box.z) >= 0 ? 1 : -1;
+  return { name: best.name, x: box.x, z: box.z, ry: Math.atan2(front.x * side, front.z * side), sx: best.sx, sy: best.sy, sz: best.sz };
+}
 
 const FACADES = ['#efe6d2', '#e8d7b5', '#d9c29a', '#f2e8dc', '#cfd6cf', '#e6cfc2', '#d8d2c4', '#c9b79c', '#f0dfbf', '#bfc8cf'];
 const ROOFS = ['#8c3b2c', '#7a3424', '#5f5a57', '#9a4a32', '#4f4b49'];
@@ -27,6 +100,7 @@ class MeshBuilder {
     this.pos = [];
     this.nrm = [];
     this.col = [];
+    this.uv = []; // only filled by meshes that carry a texture
   }
 
   tri(a, b, c, n, color) {
@@ -47,6 +121,7 @@ class MeshBuilder {
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(this.nrm, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    if (this.uv.length) g.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
     g.computeBoundingSphere();
     return g;
   }
@@ -104,7 +179,8 @@ function flatPolygon(mb, pts, y, color) {
   }
 }
 
-function extrude(mb, b, wallColor, roofColor) {
+// Walls go to `mb`, the roof to `roofMb`. With `windows` the walls get uv: one window per ~3 m and storey.
+function extrude(mb, roofMb, b, wallColor, roofColor, windows = false) {
   const pts = b.pts;
   const h = b.h;
   const y0 = WALK_Y - 0.05;
@@ -118,9 +194,43 @@ function extrude(mb, b, wallColor, roofColor) {
     // cheap baked lighting so facades read without shadows
     const lit = 0.78 + 0.22 * Math.max(0, nx * 0.55 + nz * -0.83);
     shade.copy(wallColor).multiplyScalar(lit);
-    mb.quad([p.x, y0, p.z], [q.x, y0, q.z], [q.x, y0 + h, q.z], [p.x, y0 + h, p.z], [nx, 0, nz], shade);
+    // counter-clockwise seen from outside (back faces are culled)
+    mb.quad([q.x, y0, q.z], [p.x, y0, p.z], [p.x, y0 + h, p.z], [q.x, y0 + h, q.z], [nx, 0, nz], shade);
+    if (windows) {
+      const u = l < 2 ? 0 : Math.max(1, Math.round(l / 3)), v = Math.max(1, Math.round(h / 3.2));
+      mb.uv.push(0, 0, u, 0, u, v, 0, 0, u, v, 0, v);
+    }
   }
-  flatPolygon(mb, pts, y0 + h, roofColor);
+  flatPolygon(roofMb, pts, y0 + h, roofColor);
+}
+
+// One facade tile (a window in a white wall, tinted by the vertex colours); null in Node.
+function windowTexture() {
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  const x = c.getContext('2d');
+  if (!x) return null;
+  x.fillStyle = '#ffffff';
+  x.fillRect(0, 0, 64, 64);
+  x.fillStyle = '#d9d4cb'; // storey line
+  x.fillRect(0, 61, 64, 3);
+  x.fillStyle = '#f7f5f0'; // frame + sill
+  x.fillRect(17, 12, 30, 38);
+  x.fillStyle = '#b9b2a6';
+  x.fillRect(14, 49, 36, 4);
+  x.fillStyle = '#4a5b6e'; // panes
+  x.fillRect(20, 15, 11, 32);
+  x.fillRect(33, 15, 11, 32);
+  x.fillStyle = '#7d93a8';
+  x.fillRect(20, 15, 11, 9);
+  x.fillRect(33, 15, 11, 9);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  return tex;
 }
 
 // White text on a blue motorway board (needs a DOM canvas; in Node the board stays plain blue).
@@ -156,7 +266,7 @@ function signTexture(lines, road) {
   return tex;
 }
 
-// Build every static mesh for an OSM city. Returns { group, props, lights, dispose }.
+// Build every static mesh for an OSM city. Returns { group, props, lights, archPlacements, dispose }.
 export function buildCityMeshes(city, opts = {}) {
   const group = new THREE.Group();
   group.name = `city:${city.id}`;
@@ -272,9 +382,12 @@ export function buildCityMeshes(city, opts = {}) {
   add(marks, vcMat(0.6), 'markings', { receive: false });
 
   // buildings
-  const bld = new MeshBuilder();
+  const bld = new MeshBuilder();     // plain solids: roofs, churches, crash barriers
+  const facades = new MeshBuilder(); // walls with windows
   const wall = new THREE.Color();
   const roof = new THREE.Color();
+  const archPlacements = new Map();
+  const putArch = (name, item) => { if (!archPlacements.has(name)) archPlacements.set(name, []); archPlacements.get(name).push(item); };
   for (const b of city.buildings) {
     if (b.kind === 'park') continue;
     const r = hash(b.i);
@@ -282,14 +395,23 @@ export function buildCityMeshes(city, opts = {}) {
       // galvanised crash barrier
       wall.set('#b9bec4');
       roof.set('#d5d9dd');
-      extrude(bld, b, wall, roof);
+      extrude(bld, bld, b, wall, roof);
       continue;
     }
-    if (b.kind === 1 || b.kind === 'church') wall.set(CHURCH); else wall.set(FACADES[Math.floor(r * FACADES.length)]);
+    const arch = !lowPower ? pickArchetype(b, city) : null;
+    if (arch) {
+      putArch(arch.name, { x: arch.x, y: ROAD_Y, z: arch.z, ry: arch.ry, sx: arch.sx, sy: arch.sy, sz: arch.sz });
+      continue;
+    }
+    const church = b.kind === 1 || b.kind === 'church';
+    if (church) wall.set(CHURCH); else wall.set(FACADES[Math.floor(r * FACADES.length)]);
     roof.set(ROOFS[Math.floor(hash(b.i + 7919) * ROOFS.length)]);
-    extrude(bld, b, wall, roof);
+    extrude(church ? bld : facades, bld, b, wall, roof, !church);
   }
   add(bld, vcMat(0.92), 'buildings', { cast: !lowPower, receive: true });
+  const facadeMat = vcMat(0.92);
+  facadeMat.map = windowTexture();
+  add(facades, facadeMat, 'facades', { cast: !lowPower, receive: true });
 
   // fuel stations: canopy on four pillars + a price sign
   const fuelMat = new THREE.MeshStandardMaterial({ color: 0xf6f7f9, roughness: 0.6 });
@@ -436,5 +558,5 @@ export function buildCityMeshes(city, opts = {}) {
     });
   }
 
-  return { group, props, lights, dispose };
+  return { group, props, lights, archPlacements, dispose };
 }

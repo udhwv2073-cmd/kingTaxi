@@ -9,3 +9,7 @@ npm-debug.log*
 
 # raw OpenStreetMap downloads (re-fetchable)
 tools/osm/raw/
+
+# tool caches
+.playwright-mcp/
+__pycache__/
