@@ -1,6 +1,7 @@
 // src/game/taxiMinimap.js — canvas minimap renderer. The map rotates so the taxi always points up.
 // Draws the active city's real streets and building footprints (roadNet.js city object).
-const VIEW_METERS = 88;
+const VIEW_METERS = 120;
+const VIEW_AUTOBAHN = 360; // see further ahead at motorway speed
 const TAU = Math.PI * 2;
 export const MINIMAP_COLORS = {
   bg: '#0b1220',
@@ -21,7 +22,8 @@ export function drawMinimap(ctx, size, state) {
   const car = state.car;
   const c = size / 2;
   const R = c - 1.5;
-  const s = size / VIEW_METERS;
+  const view = state.city && state.city.kind === 'autobahn' ? VIEW_AUTOBAHN : VIEW_METERS;
+  const s = size / view;
   const heading = car.heading || 0;
   const theta = heading + Math.PI;
 
@@ -39,7 +41,7 @@ export function drawMinimap(ctx, size, state) {
 
   const city = state.city;
   if (city) {
-    const reach = VIEW_METERS * 0.75;
+    const reach = view * 0.75;
     const box = [car.x - reach, car.z - reach, car.x + reach, car.z + reach];
     // building footprints
     ctx.fillStyle = MINIMAP_COLORS.building;
@@ -111,19 +113,21 @@ export function drawMinimap(ctx, size, state) {
     ctx.fill();
   }
 
-  // destination marker (inside the map circle)
+  // where to drive now: the waiting passenger first, the destination once they are on board
+  const target = state.pickup || state.dest;
+  const targetColor = (state.pickup && state.pickup.color) || MINIMAP_COLORS.dest;
   let edgeMarker = null;
-  if (state.dest) {
-    const dx = (state.dest.x - car.x) * s;
-    const dz = (state.dest.z - car.z) * s;
+  if (target) {
+    const dx = (target.x - car.x) * s;
+    const dz = (target.z - car.z) * s;
     const rx = dx * Math.cos(theta) - dz * Math.sin(theta);
     const ry = dx * Math.sin(theta) + dz * Math.cos(theta);
     const len = Math.hypot(rx, ry);
     if (len > R - 8) {
       const k = (R - 8) / (len || 1);
       edgeMarker = { x: c + rx * k, y: c + ry * k };
-    } else {
-      drawDiamond(ctx, c + rx, c + ry, Math.max(4.2, size * 0.04));
+    } else if (!state.pickup) {
+      drawDiamond(ctx, c + rx, c + ry, Math.max(4.2, size * 0.04), targetColor);
     }
   }
   ctx.restore();
@@ -134,7 +138,7 @@ export function drawMinimap(ctx, size, state) {
     ctx.beginPath();
     ctx.arc(edgeMarker.x, edgeMarker.y, Math.max(6.5, size * 0.065), 0, TAU);
     ctx.fill();
-    drawDiamond(ctx, edgeMarker.x, edgeMarker.y, Math.max(4.2, size * 0.042));
+    drawDiamond(ctx, edgeMarker.x, edgeMarker.y, Math.max(4.2, size * 0.042), targetColor);
   }
 
   // taxi arrow always in the centre pointing up
@@ -173,11 +177,11 @@ export function drawMinimap(ctx, size, state) {
   ctx.stroke();
 }
 
-function drawDiamond(ctx, x, y, r) {
+function drawDiamond(ctx, x, y, r, color) {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(Math.PI / 4);
-  ctx.fillStyle = MINIMAP_COLORS.dest;
+  ctx.fillStyle = color;
   ctx.strokeStyle = '#ffffff';
   ctx.lineWidth = Math.max(1.3, r * 0.28);
   ctx.beginPath();

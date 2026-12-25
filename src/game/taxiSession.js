@@ -16,7 +16,7 @@ import {
 import { ringCategory, ringColor, navigationInfo } from './taxiCity.js';
 import {
   CAR_RADIUS, collideCity, findRoute, choosePassengerOn, speedLimitAt, signalViolation, cameraPassed,
-  nearestFuel, nearestEdge, edgePoint, laneOffset,
+  nearestFuel, nearestEdge, edgePoint, laneOffset, routeSeconds,
 } from './roadNet.js';
 import {
   linksFrom, otherEnd, endFor, autobahnId, leavingEnd, autobahnEntry, kmLeft, AUTOBAHN_LENGTH, MEDIAN, CARRIAGEWAY, NO_LIMIT,
@@ -307,6 +307,11 @@ function pickIntercity(g, pick) {
   };
 }
 
+// Legal driving time plus time for lights, traffic and turning round: nobody has to speed to be on time.
+function fairSeconds(city, pts) {
+  return routeSeconds(city, pts) * 1.5 + 20;
+}
+
 export function addOffer(g, { defer = false } = {}) {
   g.offer = null;
   g.route = null;
@@ -327,6 +332,7 @@ export function addOffer(g, { defer = false } = {}) {
   if (intercity) {
     g.offer = intercity;
     updateRoute(g, true);
+    g.offer.patience = Math.max(WAIT_PATIENCE, fairSeconds(g.city, g.route));
     if (g.scene) {
       g.scene.passengerWait(pick.passengerIndex, pick.pickup);
       g.scene.setRing({ x: pick.pickup.x, z: pick.pickup.z, color: INTERCITY_RING_COLOR, category: 'long' });
@@ -344,13 +350,14 @@ export function addOffer(g, { defer = false } = {}) {
     pathPts: pick.pathPts,
     pathMeters: pick.pathMeters,
     estimate: estimateFare(pick.pathMeters),
-    par: computePar(pick.pathMeters),
+    par: Math.max(computePar(pick.pathMeters), fairSeconds(g.city, pick.pathPts)),
     category,
     nameKey: `taxi.passengers.names.${pick.passengerIndex}`,
     holding: 0,
     waited: 0,
   };
   updateRoute(g, true);
+  g.offer.patience = Math.max(WAIT_PATIENCE, fairSeconds(g.city, g.route));
   if (g.scene) {
     g.scene.passengerWait(pick.passengerIndex, pick.pickup);
     g.scene.setRing({ x: pick.pickup.x, z: pick.pickup.z, color: ringColor(category), category });
@@ -582,6 +589,7 @@ export function completeTripNow(g) {
 // The driver calls it a day: summary, career statistics, save.
 export function endDay(g) {
   g.day.ended = true;
+  g.travel = null;
   const summary = daySummary(g.day);
   const save = {
     ...g.save,
@@ -793,7 +801,7 @@ export function stepPlaying(g, dt) {
         pushToast(g, 'taxi.toast.slowDown', null, 'info');
       }
     }
-  } else if (g.offer && !g.holdActive && (g.offer.waited += dt) >= WAIT_PATIENCE) {
+  } else if (g.offer && !g.holdActive && (g.offer.waited += dt) >= (g.offer.patience ?? WAIT_PATIENCE)) {
     // the waiting passenger gave up: they walk away and someone else calls a taxi
     g.day.missed += 1;
     if (g.scene) {
@@ -898,7 +906,7 @@ export function makeHud(g, t, lang = 'ar') {
       intercity: o.intercity ? o.intercity.to : null,
       holding: g.holdActive ? g.hold : 0,
       holdTime: PICKUP_HOLD,
-      patience: Math.max(0, Math.min(1, 1 - (o.waited || 0) / WAIT_PATIENCE)),
+      patience: Math.max(0, Math.min(1, 1 - (o.waited || 0) / (o.patience ?? WAIT_PATIENCE))),
       category: o.category,
       dist,
     };

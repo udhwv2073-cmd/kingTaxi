@@ -1455,22 +1455,74 @@ test('minimap is visible when a shift starts and is toggled from the HUD and the
 });
 
 const TAXI_MODELS = [
-  'arrow_3d', 'barrier', 'bench', 'block_sidewalk',
-  'building_a', 'building_b', 'building_c', 'building_d', 'building_e', 'building_f',
-  'bus', 'bus_stop', 'car_hatch', 'car_pickup', 'car_sedan', 'car_van', 'cone', 'garage', 'hydrant',
-  'lm_fountain', 'lm_hotel', 'lm_mall', 'lm_palace', 'lm_stadium', 'lm_station', 'mailbox',
-  'passenger_a', 'passenger_b', 'passenger_c', 'passenger_d', 'passenger_e', 'passenger_f',
-  'pickup_ring', 'road_corner', 'road_cross', 'road_straight', 'road_t', 'street_lamp',
-  'taxi', 'taxi_lod1', 'taxi_stand', 'traffic_light', 'trash_bin', 'tree', 'tree_round',
+  'arrow_3d',
+  'barrier',
+  'bench',
+  'block_sidewalk',
+  'building_a',
+  'building_b',
+  'building_c',
+  'building_d',
+  'building_e',
+  'building_f',
+  'building_g',
+  'building_h',
+  'building_i',
+  'building_j',
+  'building_k',
+  'building_l',
+  'building_m',
+  'building_n',
+  'building_o',
+  'building_p',
+  'building_q',
+  'building_r',
+  'building_s',
+  'building_t',
+  'bus',
+  'bus_stop',
+  'car_hatch',
+  'car_pickup',
+  'car_sedan',
+  'car_van',
+  'cone',
+  'garage',
+  'hydrant',
+  'lm_fountain',
+  'lm_hotel',
+  'lm_mall',
+  'lm_palace',
+  'lm_stadium',
+  'lm_station',
+  'mailbox',
+  'passenger_a',
+  'passenger_b',
+  'passenger_c',
+  'passenger_d',
+  'passenger_e',
+  'passenger_f',
+  'pickup_ring',
+  'road_corner',
+  'road_cross',
+  'road_straight',
+  'road_t',
+  'street_lamp',
+  'taxi',
+  'taxi_lod1',
+  'taxi_stand',
+  'traffic_light',
+  'trash_bin',
+  'tree',
+  'tree_round',
 ];
 const TAXI_PASSENGERS = ['passenger_a', 'passenger_b', 'passenger_c', 'passenger_d', 'passenger_e', 'passenger_f'];
 const PASSENGER_CLIPS = ['Cheer', 'Enter', 'Idle', 'Walk', 'Wave'];
 
-test('all 45 Blender models exist as glTF binaries under the 3 MB budget', () => {
-  assert.equal(TAXI_MODELS.length, 45);
+test('all 59 Blender models exist as glTF binaries under the 3 MB budget', () => {
+  assert.equal(TAXI_MODELS.length, 59);
   const dir = path.join(ROOT, 'public/models/taxi');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.glb')).sort();
-  assert.deepEqual(files, TAXI_MODELS.map((n) => `${n}.glb`).sort(), 'exactly the 45 expected GLBs are shipped');
+  assert.deepEqual(files, TAXI_MODELS.map((n) => `${n}.glb`).sort(), 'exactly the 59 expected GLBs are shipped');
   let total = 0;
   for (const name of TAXI_MODELS) {
     const { buf, json } = glbData(`public/models/taxi/${name}.glb`);

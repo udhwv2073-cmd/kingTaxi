@@ -664,7 +664,16 @@
   color: #bae6fd;
 }
 
+/* the key list helps at the start of a drive, then gets out of the way (it stays in the settings) */
+@keyframes keys-fade {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
 .hud-keys {
+  animation: keys-fade 0.6s ease 14s forwards;
   position: absolute;
   left: 50%;
   bottom: calc(16px + env(safe-area-inset-bottom));

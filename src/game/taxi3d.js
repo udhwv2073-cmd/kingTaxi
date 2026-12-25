@@ -197,7 +197,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     return { minX, maxX, minZ, maxZ };
   }
 
-  function addInstanced(name, list, parent = gridGroup, occList = gridOccluders) {
+  function addInstanced(name, list, parent = gridGroup, occList = gridOccluders, cull = false) {
     const tpl = models[name];
     if (!tpl || !list.length) return;
     tpl.scene.updateMatrixWorld(true);
@@ -213,14 +213,15 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
         const it = list[i];
         _p.set(it.x, it.y, it.z);
         _q.setFromAxisAngle(_yAxis, it.ry || 0);
-        _s.setScalar(it.s || 1);
+        if (it.sx != null || it.sy != null || it.sz != null) _s.set(it.sx ?? 1, it.sy ?? 1, it.sz ?? 1);
+        else _s.setScalar(it.s || 1);
         _m.compose(_p, _q, _s).multiply(mesh.matrixWorld);
         inst.setMatrixAt(i, _m);
       }
       inst.instanceMatrix.needsUpdate = true;
       inst.castShadow = !noShadow;
       inst.receiveShadow = !SMALL_PROPS.has(name);
-      inst.frustumCulled = false;
+      inst.frustumCulled = cull;
       inst.name = `inst:${name}`;
       parent.add(inst);
     }
@@ -424,7 +425,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     arrowMat.toneMapped = false;
     o.material = arrowMat;
   });
-  arrowRoot.scale.setScalar(1.25);
+  arrowRoot.scale.setScalar(0.85);
   arrowRoot.visible = false;
   arrowRoot.name = 'destArrow';
   playGroup.add(arrowRoot);
@@ -663,6 +664,16 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     const occ = [];
     const lights = [];
     for (const [name, list] of meshes.props) addInstanced(name, list, group, occ);
+    // buildings are instanced per 150 m block, so blocks out of view (and out of the shadow map) cost nothing
+    for (const [name, list] of meshes.archPlacements) {
+      const blocks = new Map();
+      for (const it of list) {
+        const k = `${Math.floor(it.x / 150)},${Math.floor(it.z / 150)}`;
+        if (!blocks.has(k)) blocks.set(k, []);
+        blocks.get(k).push(it);
+      }
+      for (const block of blocks.values()) addInstanced(name, block, group, occ, true);
+    }
     const offsets = new Map(city.signalNodes.map((ni) => [ni, city.nodes[ni].signalOffset || 0]));
     for (const l of meshes.lights) spawnSignalLight(l.x, l.z, l.ry, l.axis, offsets.get(l.node) || 0, group, lights, occ);
     cityGroup.add(group);
@@ -681,6 +692,7 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
   let shakeT = 0;
   let ringCtx = null;
   let arrowCtx = null;
+  let arrowYaw = 0;
 
   function applyModeVisibility() {
     showroom.visible = mode === 'showroom';
@@ -917,10 +929,18 @@ export function createTaxiScene({ canvas, models, lowPower, onHonk = null }) {
     if (arrowCtx && (camMode !== 'chase' || camPull > 0.6)) {
       arrowRoot.visible = true;
       const bob = Math.sin(playTime * 3.4) * 0.13;
-      arrowRoot.position.set(car.x, 3.15 + bob, car.z);
+      // from the driver's seat the arrow floats ahead of the bonnet, otherwise above the roof
+      const lead = camMode === 'hood' ? 7 : 0;
+      arrowRoot.position.set(car.x + Math.sin(car.heading) * lead, (lead ? 2.5 : 3.15) + bob, car.z + Math.cos(car.heading) * lead);
       const dx = arrowCtx.x - car.x;
       const dz = arrowCtx.z - car.z;
-      if (dx * dx + dz * dz > 0.0001) arrowRoot.rotation.y = Math.atan2(dx, dz);
+      if (dx * dx + dz * dz > 0.0001) arrowYaw = Math.atan2(dx, dz);
+      arrowRoot.quaternion.setFromAxisAngle(_yAxis, arrowYaw);
+      if (camMode !== 'top') {
+        // the flat arrow is edge-on to a camera at its height: lean its top face towards the viewer
+        _p.setFromMatrixColumn(camera.matrixWorld, 0);
+        arrowRoot.quaternion.premultiply(_q.setFromAxisAngle(_p, 0.85));
+      }
     } else {
       arrowRoot.visible = false;
     }
